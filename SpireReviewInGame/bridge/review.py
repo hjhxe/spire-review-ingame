@@ -615,9 +615,11 @@ def iter_choice_scores(backend, pending, following, session, serial, expected, r
         options = {}
     elif before.kind == s.Kind.SHOP:
         options = shop_outcomes(before, following, picked, vocab, backend.engine.model.catalog)
+    elif before.kind == s.Kind.CARD_REWARD:
+        options = reward_outcomes(before, following, picked, vocab,
+                                  getattr(getattr(backend.engine, "model", None), "catalog", None))
     else:
-        build = reward_outcomes if before.kind == s.Kind.CARD_REWARD else event_outcomes
-        options = build(before, following, picked, vocab)
+        options = event_outcomes(before, following, picked, vocab)
     choices = []
     names = game_choice_titles(backend.mod.parent.parent)
     key = f"{session}:choices:{serial}"
@@ -646,6 +648,8 @@ def iter_choice_scores(backend, pending, following, session, serial, expected, r
         backend.engine.games.pop(key, None)
     if len(choices) < 2 or not any(choice.get("played") for choice in choices):
         return []
+    if observed.get("replay_status"):
+        observed["replay_status"] += "；备选由录制画面重建"
     return sorted(choices, key=lambda item: item["win"], reverse=True)
 
 

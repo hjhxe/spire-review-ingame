@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 6
+REVISION = 7
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 

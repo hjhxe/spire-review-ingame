@@ -4,6 +4,7 @@ import struct
 import numpy as np
 from spire import schema as s
 from spire.proto import card_content_key, fnv1a32, frame_problems, parse_frame
+from catalog_rules import card_add_effect
 from shop_branches import KNOWN_OWNED
 
 
@@ -34,6 +35,19 @@ def _pack(frame, tables):
 
 def _outcome(before, after, offer):
     tables = {table: after.table(table).copy() for table in s.Table}
+    if offer is None:
+        # Nothing was added, so undo exactly what adding one card could have changed:
+        # the seat's resources and any relic counter.  Everything else (offers, refs,
+        # potions) stays as the real frame shows it, so referenced rows keep their order.
+        seats = tables[s.Table.SEATS]
+        before_seats = before.table(s.Table.SEATS)
+        for column in (s.SeatCol.HP, s.SeatCol.MAX_HP, s.SeatCol.GOLD, s.SeatCol.DECK_COUNT):
+            seats[:, column] = before_seats[:, column]
+        counters = {int(row[s.RelicCol.RELIC_ID]): int(row[s.RelicCol.COUNTER])
+                    for row in before.table(s.Table.RELICS)}
+        for row in tables[s.Table.RELICS]:
+            if int(row[s.RelicCol.RELIC_ID]) in counters:
+                row[s.RelicCol.COUNTER] = counters[int(row[s.RelicCol.RELIC_ID])]
     original = before.table(s.Table.CARDS)
     deck = {}
     for row in original[original[:, s.CardCol.ZONE] == s.Zone.DECK]:
@@ -80,7 +94,33 @@ def _outcome(before, after, offer):
     return _pack(after, tables)
 
 
-def reward_outcomes(before, after, chosen, vocab):
+def _owned_relic_ids(frame):
+    return [int(row[s.RelicCol.RELIC_ID]) for row in frame.table(s.Table.RELICS)
+            if row[s.RelicCol.ZONE] == s.ItemZone.OWNED]
+
+
+def unmodelled_card_add(before, vocab, catalog=None, adds_card=True):
+    """Whether an owned relic makes the rebuilt alternatives differ from the real game.
+
+    The alternative frames keep the real choice's non-deck state and swap only the card.
+    When the player really did take a card, a reaction that depends only on "a card was
+    added" (heal, gold, counters) is the same for every alternative, so it can be copied.
+    A reaction that depends on which card it is (upgrade/enchant by type) cannot, and a
+    skipped reward tells us nothing about what would have happened, so any reaction at all
+    is then unsafe.  With a catalog the answer comes from the relic's own description, so
+    new relics need no code change; without one, fall back to the legacy whitelist.
+    """
+    owned = _owned_relic_ids(before)
+    if catalog is None:
+        allowed = KNOWN_OWNED - {"BOOK_OF_FIVE_RINGS"}
+        return any(vocab.name("relic", relic_id) not in allowed for relic_id in owned)
+    effects = [card_add_effect(catalog, relic_id) for relic_id in owned]
+    if adds_card:
+        return any(effect in (None, "conditional") for effect in effects)
+    return any(effect is not False and effect is not None for effect in effects)
+
+
+def reward_outcomes(before, after, chosen, vocab, catalog=None):
     if (before.kind != s.Kind.CARD_REWARD or after.kind != s.Kind.REWARD or
             before.episode_id != after.episode_id or before.step_id + 1 != after.step_id or
             before.gvals[s.G.TOTAL_FLOOR] != after.gvals[s.G.TOTAL_FLOOR] or
@@ -88,18 +128,9 @@ def reward_outcomes(before, after, chosen, vocab):
             before.gvals[s.G.N_SEATS] != 1 or before.gvals[s.G.IN_COMBAT] or after.gvals[s.G.IN_COMBAT] or
             after.rows[s.Table.REFS] or any(after.pub_rows[1:]) or after.sr_rows > 0):
         return {}
-    allowed = KNOWN_OWNED - {"BOOK_OF_FIVE_RINGS"}
-    if any(vocab.name("relic", int(row[s.RelicCol.RELIC_ID])) not in allowed
-           for row in before.table(s.Table.RELICS)):
-        return {}
     if (any(c[s.CardCol.ZONE] not in (s.Zone.DECK, s.Zone.OFFER) or c[s.CardCol.LINK_ROW] != -1
             for c in before.table(s.Table.CARDS)) or
             any(c[s.CardCol.ZONE] != s.Zone.DECK for c in after.table(s.Table.CARDS))):
-        return {}
-    seats_before = before.table(s.Table.SEATS).copy()
-    seats_after = after.table(s.Table.SEATS).copy()
-    seats_before[:, s.SeatCol.DECK_COUNT] = seats_after[:, s.SeatCol.DECK_COUNT]
-    if not np.array_equal(seats_before, seats_after):
         return {}
     options = before.table(s.Table.OPTIONS)
     if (len(options) != 1 or options[0, s.OptionCol.KIND] != s.OptionKind.CARD_REWARD_ALT or
@@ -116,7 +147,11 @@ def reward_outcomes(before, after, chosen, vocab):
             actions[i] = None
         else:
             return {}
-    if chosen not in actions or _outcome(before, after, actions[chosen]) != bytes(after.payload):
+    if chosen not in actions:
+        return {}
+    if unmodelled_card_add(before, vocab, catalog, actions[chosen] is not None):
+        return {}
+    if _outcome(before, after, actions[chosen]) != bytes(after.payload):
         return {}
     results = {i: _outcome(before, after, offer) for i, offer in actions.items()}
     if any(frame_problems(parse_frame(frame, verify_hashes=True)) for frame in results.values()):
