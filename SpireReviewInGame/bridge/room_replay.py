@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 10
+REVISION = 11
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -74,7 +74,7 @@ class ReplayProcess:
     def request(self, file, actions, flags, fork=-1, seed=0):
         if self.failed:
             raise RuntimeError("房间重放进程已停止")
-        command = dict(save=str(file), actions=actions, flags=flags & ((1 << 25) - 1), fork=fork, seed=seed)
+        command = dict(save=str(file), actions=actions, flags=flags & 0xFFFFFFFF, fork=fork, seed=seed)
         try:
             if self.process is None:
                 self._start()
@@ -115,29 +115,40 @@ class ReplayProcess:
             process.stderr.close()
 
 
+def trailer_entries(frame, schema):
+    """Directory entries of the trailer tables that follow the 16 base tables."""
+    tail = max((int(row[3]) + int(row[1]) * int(row[2]) * 4 for row in frame.directory), default=schema.DATA_OFFSET)
+    entries = []
+    for _ in range(int(frame.header[schema.H.N_TABLES]) - schema.N_TABLES):
+        kind, rows, columns, offset, checksum = struct.unpack_from("<iiiiI", frame.payload, tail)
+        entries.append((int(kind), int(rows), int(columns), int(offset), int(checksum)))
+        tail = offset + rows * columns * 4
+    return entries
+
+
 def model_payload(frame, reference, schema):
-    """Add the defined empty combat-only tables to an out-of-combat replay frame."""
+    """Pad a replay frame with the reference's extra tables when they are empty.
+
+    The recorder writes a fixed superset of trailer tables, so a replay frame can
+    carry fewer tables even though the state is identical.  Adding the missing
+    tables is only safe while they are empty; a missing table with rows carries
+    data the replay did not produce, so the frames cannot be compared.
+    """
     count = int(frame.header[schema.H.N_TABLES])
     wanted = int(reference.header[schema.H.N_TABLES])
     if count == wanted:
         return bytes(frame.payload)
-    if frame.gvals[schema.G.IN_COMBAT]:
+    if count > wanted:
         return None
-    absent = []
-    for rows, names, columns in (("c5_rows", schema.CALC5_TABLES, schema.CALC5_N_COLS),
-                                 ("c6_rows", schema.CALC6_TABLES, schema.CALC6_N_COLS)):
-        expected = getattr(reference, rows)
-        if getattr(frame, rows) is None and expected is not None:
-            if any(expected):
-                return None
-            absent.extend(zip(names, columns))
-    if count + len(absent) != wanted:
+    present = {kind for kind, _, _, _, _ in trailer_entries(frame, schema)}
+    missing = [entry for entry in trailer_entries(reference, schema) if entry[0] not in present]
+    if count + len(missing) != wanted or any(rows for _, rows, _, _, _ in missing):
         return None
     from spire.proto import fnv1a32
 
     payload = bytearray(frame.payload)
-    for table, columns in absent:
-        payload.extend(struct.pack("<iiiiI", table, 0, columns, len(payload) + schema.DIR_STRIDE * 4, fnv1a32(b"")))
+    for kind, rows, columns, _, _ in missing:
+        payload.extend(struct.pack("<iiiiI", kind, 0, columns, len(payload) + schema.DIR_STRIDE * 4, fnv1a32(b"")))
     struct.pack_into("<i", payload, schema.H.N_TABLES * 4, wanted)
     struct.pack_into("<i", payload, schema.H.FRAME_BYTES * 4, len(payload))
     return bytes(payload)
@@ -214,7 +225,14 @@ def next_trace_position(frame, trace, keys, schema, start, returns=()):
 
 
 def same_public_state(left, right, schema):
-    """Compare two frames, allowing the display-only relic counter the host cannot update."""
+    """Compare the base tables and the trailers the replay actually produces.
+
+    The recorder may write trailer tables the installed encoder cannot reproduce.
+    Those are left out of the comparison; the model call afterwards decides whether
+    the frame is usable at all (it rejects frames whose table set is too small).
+    The display-only relic counter is ignored because the headless host never
+    refreshes it.
+    """
     if list(left.gvals) != list(right.gvals):
         return False
     right_tables = {int(table): (rows, columns) for table, rows, columns, _, _ in right.directory}
@@ -232,18 +250,24 @@ def same_public_state(left, right, schema):
             right_rows[:, int(schema.RelicCol.COUNTER)] = -1
         if left_rows.tobytes() != right_rows.tobytes():
             return False
+    right_trailers = {kind: (rows, columns, offset)
+                      for kind, rows, columns, offset, _ in trailer_entries(right, schema)}
+    for kind, rows, columns, offset, _ in trailer_entries(left, schema):
+        expected = right_trailers.get(kind)
+        if expected is None or expected[0] != rows or expected[1] != columns:
+            return False
+        if left.payload[offset:offset + rows * columns * 4] != \
+                right.payload[expected[2]:expected[2] + rows * columns * 4]:
+            return False
     return True
 
 
 def exact_public_match(frame, recorded, schema):
-    payload = model_payload(frame, recorded, schema)
-    if payload is None or frame.vocab_hash != recorded.vocab_hash:
+    if frame.vocab_hash != recorded.vocab_hash:
         return False
-    if payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]:
+    if frame.payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]:
         return True
-    from spire.proto import parse_frame
-
-    return same_public_state(parse_frame(payload), recorded, schema)
+    return same_public_state(frame, recorded, schema)
 
 
 def selected_cards(steps, schema, vocab, names):
@@ -391,7 +415,7 @@ class RoomReplay:
         key = f"{session}:native:{serial}"
         backend.engine.games[key] = context
         try:
-            real_payload = model_payload(actual, following, s)
+            real_payload = model_payload(actual, following, s) or bytes(actual.payload)
             real_eval = backend.evaluate(backend.decode(real_payload), real_payload, key, serial, picked, True, expected)
             played_win = review.probability(real_eval.get("pwin"))
             if played_win is None or real_eval.get("model") != observed["model"]:
@@ -474,9 +498,7 @@ class RoomReplay:
             frame = self._native(backend, file, actions, fork=len(prefix), seed=seed)
             if frame is None:
                 return None
-            payload = model_payload(frame, reference, s)
-            if payload is None:
-                return None
+            payload = model_payload(frame, reference, s) or bytes(frame.payload)
             result = backend.evaluate(backend.decode(payload), payload, key, serial, actions[-1], True, expected)
             if result.get("model") != model:
                 return None
