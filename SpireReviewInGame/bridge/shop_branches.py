@@ -4,6 +4,7 @@ from spire import schema as s
 from spire.proto import card_content_key
 
 from branch_frames import card_extra, collect_tables, deck_change, pack, rows_with_vars, same_room, verified
+from catalog_rules import card_add_effect
 
 
 # These have no extra effect when acquired in a shop, or activate only in combat.
@@ -76,12 +77,15 @@ def _removed_card(before, after):
     return removed[0] if len(removed) == 1 and not counts else None
 
 
-def _shop_frame(before, template, selected, removed, vocab):
+def _shop_frame(before, template, selected, removed, vocab, sold_option=None):
     seats = rows_with_vars(before, s.Table.SEATS)
     seat = seats[0][0]
     options = rows_with_vars(before, s.Table.OPTIONS)
     items = {table: rows_with_vars(before, table) for table in ITEM_COLUMNS}
     run = before.pub_run.copy()
+    sold_flags = 0
+    if sold_option is not None:
+        sold_flags = int(template.table(s.Table.OPTIONS)[sold_option][s.OptionCol.FLAGS])
     if selected is not None:
         selected_option = options[selected][0]
         seat[s.SeatCol.GOLD] -= selected_option[s.OptionCol.PRICE]
@@ -95,7 +99,17 @@ def _shop_frame(before, template, selected, removed, vocab):
             item = items[table].pop(index)
             if table == s.Table.CARDS:
                 items[table] = deck_change(items[table], item, 1)
-                added_card_effect(items[s.Table.RELICS], seat, vocab)
+                # Buying any card fires the same "a card was added" effects, so keep the
+                # real aftermath's resources instead of re-deriving the game's counters.
+                after_seat = template.table(s.Table.SEATS)[0]
+                seat[s.SeatCol.HP] = after_seat[s.SeatCol.HP]
+                seat[s.SeatCol.MAX_HP] = after_seat[s.SeatCol.MAX_HP]
+                counters = {int(row[s.RelicCol.RELIC_ID]): int(row[s.RelicCol.COUNTER])
+                            for row in template.table(s.Table.RELICS)}
+                for row, _ in items[s.Table.RELICS]:
+                    relic_id = int(row[s.RelicCol.RELIC_ID])
+                    if relic_id in counters:
+                        row[s.RelicCol.COUNTER] = counters[relic_id]
             elif table == s.Table.RELICS:
                 row = item[0]
                 row[s.RelicCol.ZONE] = s.ItemZone.OWNED
@@ -109,7 +123,8 @@ def _shop_frame(before, template, selected, removed, vocab):
                 row[s.PotionCol.FLAGS] = s.PotionFlag.DISCARDABLE
                 items[table].append(item)
                 items[table].sort(key=lambda item: (item[0][s.PotionCol.ZONE], item[0][s.PotionCol.SLOT]))
-        selected_option[[s.OptionCol.FLAGS, s.OptionCol.PRICE, s.OptionCol.REF_TABLE, s.OptionCol.REF_ROW]] = [0, -1, -1, -1]
+        selected_option[[s.OptionCol.FLAGS, s.OptionCol.PRICE, s.OptionCol.REF_TABLE, s.OptionCol.REF_ROW]] = \
+            [sold_flags, -1, -1, -1]
 
     seat[s.SeatCol.DECK_COUNT] = sum(r[s.CardCol.COUNT] for r, _ in items[s.Table.CARDS] if r[s.CardCol.ZONE] == s.Zone.DECK)
     refs = {}
@@ -152,9 +167,16 @@ def shop_outcomes(before, after, chosen, vocab, catalog=None):
     removal = removal_purchase(before, chosen, vocab)
     if not removal and before.step_id + 1 != after.step_id:
         return {}
-    if any(vocab.name("relic", int(row[s.RelicCol.RELIC_ID])) not in KNOWN_OWNED
-           for row in before.table(s.Table.RELICS) if row[s.RelicCol.ZONE] == s.ItemZone.OWNED):
-        return {}
+    owned = [int(row[s.RelicCol.RELIC_ID]) for row in before.table(s.Table.RELICS)
+             if row[s.RelicCol.ZONE] == s.ItemZone.OWNED]
+    effects = [card_add_effect(catalog, relic_id) for relic_id in owned] if catalog is not None else [None]
+    # A card-dependent reaction makes an alternative card unsafe; a count-only reaction is
+    # safe only when the real purchase was also a card, because then the real aftermath
+    # already contains it.
+    conditional = any(effect in (None, "conditional") for effect in effects)
+    count_only = any(effect == "count" for effect in effects)
+    actual_source = shop_source(before, chosen)
+    actual_table = int(actual_source[1][s.OptionCol.REF_TABLE]) if actual_source is not None else None
     removed = _removed_card(before, after) if removal else None
     allowed = {}
     for index in range(before.n_actions):
@@ -163,9 +185,13 @@ def shop_outcomes(before, after, chosen, vocab, catalog=None):
             continue
         option_row, option = source
         table, ref = map(int, option[[s.OptionCol.REF_TABLE, s.OptionCol.REF_ROW]])
-        if table == s.Table.RELICS:
+        if table == s.Table.CARDS:
+            if conditional or (count_only and actual_table != s.Table.CARDS):
+                continue
+        elif table == s.Table.RELICS:
             relic = before.table(table)[ref]
-            if vocab.name("relic", int(relic[s.RelicCol.RELIC_ID])) not in PASSIVE_PURCHASES:
+            definition = catalog.entry("relic", int(relic[s.RelicCol.RELIC_ID])) if catalog is not None else None
+            if not definition or definition.get("has_upon_pickup_effect"):
                 continue
         elif table == s.Table.POTIONS:
             potion = before.table(table)[ref]
@@ -175,8 +201,11 @@ def shop_outcomes(before, after, chosen, vocab, catalog=None):
         elif table not in ITEM_COLUMNS and not (index == chosen and removed is not None):
             continue
         allowed[index] = option_row
-    if chosen not in allowed or _shop_frame(before, after, allowed[chosen], removed, vocab) != bytes(after.payload):
+    if chosen not in allowed:
         return {}
-    result = {index: _shop_frame(before, after, row, removed, vocab) for index, row in allowed.items()}
+    actual = allowed[chosen]
+    if _shop_frame(before, after, actual, removed, vocab, actual) != bytes(after.payload):
+        return {}
+    result = {index: _shop_frame(before, after, row, removed, vocab, actual) for index, row in allowed.items()}
     result[-1] = _shop_frame(before, after, None, None, vocab)
     return {index: payload for index, payload in result.items() if verified(payload)}

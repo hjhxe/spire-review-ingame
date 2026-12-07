@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 8
+REVISION = 9
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -213,10 +213,37 @@ def next_trace_position(frame, trace, keys, schema, start, returns=()):
     return position
 
 
+def same_public_state(left, right, schema):
+    """Compare two frames, allowing the display-only relic counter the host cannot update."""
+    if list(left.gvals) != list(right.gvals):
+        return False
+    right_tables = {int(table): (rows, columns) for table, rows, columns, _, _ in right.directory}
+    for table, rows, columns, _, _ in left.directory:
+        if not rows:
+            continue
+        expected = right_tables.get(int(table))
+        if expected != (rows, columns):
+            return False
+        left_rows, right_rows = left.table(int(table)), right.table(int(table))
+        if int(table) == int(schema.Table.RELICS):
+            left_rows = left_rows.copy()
+            right_rows = right_rows.copy()
+            left_rows[:, int(schema.RelicCol.COUNTER)] = -1
+            right_rows[:, int(schema.RelicCol.COUNTER)] = -1
+        if left_rows.tobytes() != right_rows.tobytes():
+            return False
+    return True
+
+
 def exact_public_match(frame, recorded, schema):
     payload = model_payload(frame, recorded, schema)
-    return (payload is not None and frame.vocab_hash == recorded.vocab_hash
-            and payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:])
+    if payload is None or frame.vocab_hash != recorded.vocab_hash:
+        return False
+    if payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]:
+        return True
+    from spire.proto import parse_frame
+
+    return same_public_state(parse_frame(payload), recorded, schema)
 
 
 def selected_cards(steps, schema, vocab, names):

@@ -41,6 +41,6 @@
 
 ## 目前不符合准则的地方（待改）
 
-- `SpireReviewInGame/bridge/menu_branches.py`、`event_branches.py`：按遗物名、事件名写的分支。应收敛为"菜单类型 + 目录效果"的通用处理。
+- `SpireReviewInGame/bridge/menu_branches.py`、`event_branches.py`：按遗物名、事件名写的分支。应收敛为"菜单类型 + 目录效果"的通用处理（商店和卡牌奖励已经改完）。
 - `SpireReviewInGame/bridge/review_nodes.py`：用中文文案前缀判断火堆行为。应改用动作类型或选项类型。
-- `SpireReviewInGame/bridge/shop_branches.py`：两份遗物名单（能买哪些、拥有哪些才敢算）。应按目录判断。
+- 报告没有"本节点为什么没有估值"的说明，界面也没有显示；无法复盘的节点目前只显示"暂无"。
