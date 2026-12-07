@@ -1,0 +1,34 @@
+# 构建 Windows 安装包
+
+准备 Windows x64、《杀戮尖塔 2》v0.114.0、Git、Python 3.11 或更新版本、.NET 9 SDK，以及单独解压的 **Windows x64 .NET 9 Runtime**。v0.10.6 的安装包使用 Runtime 9.0.23。
+
+以下命令在仓库根目录的 PowerShell 中执行。将 `$game` 和 `$runtime` 指向实际位置。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$game = 'C:\Games\Steam\steamapps\common\Slay the Spire 2'
+$runtime = 'C:\Tools\dotnet-runtime-9.0.23-win-x64'
+$upstream = Join-Path $PWD 'build/spirenet'
+
+dotnet build .\SpireReviewInGame.csproj -c Release "-p:GameDir=$game"
+
+git clone --depth 1 --branch v2.2 https://github.com/YuuLuo/spirenet.git $upstream
+$commit = git -C $upstream rev-parse HEAD
+if ($commit -ne '192d5c650e8156481db515c67fc5fa182e6c7a13') {
+    throw "Unexpected SpireNet revision $commit"
+}
+git -C $upstream apply (Join-Path $PWD 'third_party/spirenet-room-replay.patch')
+Copy-Item .\source\RoomCheckpointReplay.cs (Join-Path $upstream 'host/SpireHost.Search/')
+python (Join-Path $upstream 'host/tools/prepare_game_dir.py') $game
+& (Join-Path $upstream 'host/make-publicized.ps1')
+dotnet build (Join-Path $upstream 'host/SpireHost/SpireHost.csproj') -c Release -p:DebugType=None -m:1 -nodeReuse:false -p:UseSharedCompilation=false
+
+python .\tools\package_windows.py `
+    --mod-dll .\bin\Release\net9.0\SpireReviewInGame.dll `
+    --spirenet-root $upstream `
+    --dotnet-runtime $runtime
+```
+
+`dist` 中的 `SpireReview-InGame-v版本号.zip` 是安装包。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
+
+发版时更新 `SpireReviewInGame/SpireReviewInGame.json`、README 里的版本与兼容性和 `CHANGELOG.md`。验证 ZIP 后，将同一提交打上对应的 `v版本号` 标签，再把 ZIP 上传到这个标签的 GitHub Release。

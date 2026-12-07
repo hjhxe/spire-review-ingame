@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>SpireReviewInGame</AssemblyName>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <GameDir Condition="'$(GameDir)' == ''">$(SPIRE_REVIEW_GAME)</GameDir>
+    <GameData>$(GameDir)/data_sts2_windows_x86_64</GameData>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="source/ReviewMod.cs" />
+    <Compile Include="source/ReplayCheckpointRecorder.cs" />
+    <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" Private="false" />
+    <Reference Include="GodotSharp" HintPath="$(GameData)/GodotSharp.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(GameData)/0Harmony.dll" Private="false" />
+  </ItemGroup>
+
+  <Target Name="CheckGameReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(GameDir)' == '' Or !Exists('$(GameData)/sts2.dll') Or !Exists('$(GameData)/GodotSharp.dll') Or !Exists('$(GameData)/0Harmony.dll')"
+           Text="Set GameDir to your Windows Slay the Spire 2 installation directory." />
+  </Target>
+</Project>
