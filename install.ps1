@@ -1,7 +1,9 @@
 # 尖塔复盘一键安装：下载 GitHub 最新安装包并调用其中的 install.py。
 # 用法（Win+R）：powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/hjhxe/spire-review-ingame/main/install.ps1 | iex"
 $ErrorActionPreference = 'Stop'
+try { & "$env:SystemRoot\System32\chcp.com" 65001 | Out-Null } catch { }
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -58,7 +60,7 @@ try {
     } finally {
         Pop-Location
     }
-    if ($code -ne 0) { throw "安装失败（退出码 $code）。" }
+    if ($code -ne 0) { throw "安装没有完成（退出码 $code），请按上面的提示处理后重试。" }
     Write-Host ''
     Write-Host ("安装完成：{0}" -f $tag) -ForegroundColor Green
 } catch {

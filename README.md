@@ -25,7 +25,7 @@
 确认 SpireAdvisor 1.7.4、SpireNet v2.2 模型和带 `numpy`、`torch` 的 Python 3.11+ 已就绪，完全退出游戏，然后按 `Win+R`，粘贴下面这一行并回车。脚本会从 GitHub 下载最新安装包、校验并安装；结束前窗口会停住等你按回车。
 
 ```text
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/hjhxe/spire-review-ingame/main/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/hjhxe/spire-review-ingame/releases/latest/download/install.ps1 | iex"
 ```
 
 以后新版本也用同一行命令：脚本总是安装最新发布的版本。

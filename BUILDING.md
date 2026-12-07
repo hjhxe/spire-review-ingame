@@ -31,4 +31,4 @@ python .\tools\package_windows.py `
 
 `dist` 中的 `SpireReview-InGame-v版本号.zip` 是安装包。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
 
-发版时更新 `SpireReviewInGame/SpireReviewInGame.json`、README 里的版本与兼容性和 `CHANGELOG.md`。验证 ZIP 后，将同一提交打上对应的 `v版本号` 标签，再把 ZIP 上传到这个标签的 GitHub Release。
+发版时更新 `SpireReviewInGame/SpireReviewInGame.json`、README 里的版本与兼容性和 `CHANGELOG.md`。把根目录的 `install.ps1` 作为 release 资产上传（一键安装命令固定指向 `releases/latest/download/install.ps1`）。验证 ZIP 后，将同一提交打上对应的 `v版本号` 标签，再把 ZIP 上传到这个标签的 GitHub Release。
