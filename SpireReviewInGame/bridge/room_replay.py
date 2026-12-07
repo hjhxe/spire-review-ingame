@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 9
+REVISION = 10
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -352,7 +352,7 @@ class RoomReplay:
     def choices(self, backend, pending, following, session, serial, expected, folder, entries, logs):
         from review_nodes import clean_choice
 
-        before, picked, labels, observed, context, _ = pending
+        before, picked, labels, observed, context, _menus, _opener = pending
         s = backend.schema
         if before.kind == s.Kind.CARD_REWARD:
             legal = review.card_reward_options(before, s)

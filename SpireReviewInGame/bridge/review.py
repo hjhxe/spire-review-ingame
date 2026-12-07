@@ -595,7 +595,7 @@ def iter_choice_scores(backend, pending, following, session, serial, expected, r
     from reward_branches import reward_outcomes
     from shop_branches import shop_outcomes
 
-    before, picked, labels, observed, context, menus = pending
+    before, picked, labels, observed, context, menus, opener = pending
     if replay is not None:
         try:
             native = yield from replay.choices(backend, pending, following, session, serial, expected, folder, entries, logs)
@@ -612,7 +612,8 @@ def iter_choice_scores(backend, pending, following, session, serial, expected, r
         options = shop_outcomes(before, following, picked, vocab, backend.engine.model.catalog)
     elif before.kind == s.Kind.CARD_REWARD:
         options = reward_outcomes(before, following, picked, vocab,
-                                  getattr(getattr(backend.engine, "model", None), "catalog", None))
+                                  getattr(getattr(backend.engine, "model", None), "catalog", None),
+                                  opener)
     else:
         options = event_outcomes(before, following, picked, vocab)
     choices = []
@@ -755,6 +756,25 @@ def reward_previews(trace, schema):
     return previews
 
 
+def menu_openers(records):
+    """For every recorded menu frame, the frame that opened it (the last frame of another kind).
+
+    Backing out of a menu returns to the screen the player came from.  The recorder
+    already has that frame, so a "skip / back" alternative can reuse it instead of
+    rebuilding the pre-menu state by guessing which fields to undo.
+    """
+    result = {}
+    earlier = []
+    for record in records:
+        serial, kind, automatic, frame, actual, chosen = record
+        if automatic:
+            continue
+        opener = next((item[3] for item in reversed(earlier) if item[1] != kind), None)
+        result[serial] = opener
+        earlier.append(record)
+    return result
+
+
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None):
     from route_branches import route_choices
 
@@ -765,6 +785,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
         schema = backend.schema
         records = list(recorded_decisions(folder, entries, backend, logs, errors))
         previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
+        openers = menu_openers(records)
         previous = -1
         pending_choice = None
         for serial, kind, automatic, frame, actual, chosen in records:
@@ -916,7 +937,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 action = frame.table(schema.Table.ACTIONS)[chosen, schema.ActionCol.VERB]
                 if kind == "CARDREWARD" or action == schema.Verb.CHOOSE_OPTION:
                     labels = {**prior_labels, chosen: row["chosen"]}
-                    pending_choice = (frame, chosen, labels, row, capture_branch_context(backend, tracker), [])
+                    pending_choice = (frame, chosen, labels, row, capture_branch_context(backend, tracker), [],
+                                      openers.get(serial))
             if not automatic:
                 previous = chosen
             yield row, jobs

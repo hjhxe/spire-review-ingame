@@ -29,15 +29,22 @@ def _pack(frame, tables):
         data.extend(frame.payload[off:end])
         tail = end
     struct.pack_into("<i", head, s.H.FRAME_BYTES * 4, len(head) + len(data))
+    struct.pack_into("<i", head, s.H.N_ACTIONS * 4, len(tables[s.Table.ACTIONS]))
     return bytes(head + data)
 
 
-def _outcome(before, after, offer):
+def _outcome(before, after, offer, opener=None):
     tables = {table: after.table(table).copy() for table in s.Table}
     if offer is None:
+        # Backing out of the card menu returns to the reward list the player came from,
+        # so take its offer/action rows from the recorded frame that opened the menu
+        # instead of re-deriving them.  Everything else keeps the real frame's globals
+        # so the "actual choice" check still compares against the recorded next frame.
+        if opener is not None:
+            tables[s.Table.OPTIONS] = opener.table(s.Table.OPTIONS).copy()
+            tables[s.Table.ACTIONS] = opener.table(s.Table.ACTIONS).copy()
         # Nothing was added, so undo exactly what adding one card could have changed:
-        # the seat's resources and any relic counter.  Everything else (offers, refs,
-        # potions) stays as the real frame shows it, so referenced rows keep their order.
+        # the seat's resources and any relic counter.
         seats = tables[s.Table.SEATS]
         before_seats = before.table(s.Table.SEATS)
         for column in (s.SeatCol.HP, s.SeatCol.MAX_HP, s.SeatCol.GOLD, s.SeatCol.DECK_COUNT):
@@ -117,7 +124,7 @@ def unmodelled_card_add(before, catalog, adds_card=True):
     return any(effect is not False and effect is not None for effect in effects)
 
 
-def reward_outcomes(before, after, chosen, vocab, catalog=None):
+def reward_outcomes(before, after, chosen, vocab, catalog=None, opener=None):
     if (before.kind != s.Kind.CARD_REWARD or after.kind != s.Kind.REWARD or
             before.episode_id != after.episode_id or before.step_id + 1 != after.step_id or
             before.gvals[s.G.TOTAL_FLOOR] != after.gvals[s.G.TOTAL_FLOOR] or
@@ -148,9 +155,9 @@ def reward_outcomes(before, after, chosen, vocab, catalog=None):
         return {}
     if unmodelled_card_add(before, catalog, actions[chosen] is not None):
         return {}
-    if _outcome(before, after, actions[chosen]) != bytes(after.payload):
+    if _outcome(before, after, actions[chosen], opener) != bytes(after.payload):
         return {}
-    results = {i: _outcome(before, after, offer) for i, offer in actions.items()}
+    results = {i: _outcome(before, after, offer, opener) for i, offer in actions.items()}
     if any(frame_problems(parse_frame(frame, verify_hashes=True)) for frame in results.values()):
         return {}
     return results
