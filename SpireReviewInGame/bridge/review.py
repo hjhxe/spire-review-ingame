@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import bisect
 import copy
 import datetime as dt
 import itertools
@@ -13,13 +12,9 @@ import re
 import struct
 import subprocess
 import sys
-import threading
-import traceback
-import webbrowser
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
-from queue import Queue
 
 HERE = Path(__file__).resolve().parent
 LOCAL = Path(os.environ.get("LOCALAPPDATA", Path.home()))
@@ -994,7 +989,7 @@ def drops(rows, combat_only=False):
     return sorted(result, key=lambda item: item["loss"], reverse=True)
 
 
-def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None, external=None, progress=print):
+def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None, progress=print):
     run = read_json(run_path)
     history = historic_floors(run, game_choice_titles(mod.parent.parent) if mod else None)
     player = next(iter(run.get("players") or []), {})
@@ -1004,11 +999,9 @@ def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None,
     rows = []
     if sessions:
         try:
-            backend = JsonBackend(external, mod) if external else SpireNetBackend(mod, advisor / "models")
+            backend = SpireNetBackend(mod, advisor / "models")
             rows, warnings = process_frames(sessions, backend, advisor, name, progress)
         except Exception as exc:
-            if external:
-                raise
             warnings.append(f"录制存在，无法启动分析后端（{type(exc).__name__}: {exc}）。")
     else:
         warnings.append("这局没有匹配的决策录制。")
@@ -1045,134 +1038,3 @@ def assemble_report(run, run_path, history, sessions, rows, warnings):
     )
 
 
-def export_report(data, output):
-    output.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
-    page = (HERE / "report.html").read_text(encoding="utf-8").replace("__SPIRE_REVIEW_DATA__", payload)
-    output.write_text(page, encoding="utf-8")
-
-
-def launch():
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-
-    window = tk.Tk()
-    window.title("尖塔复盘")
-    window.geometry("660x355")
-    window.minsize(585, 325)
-    family = ("Microsoft YaHei UI", 11)
-    window.option_add("*Font", family)
-    body = ttk.Frame(window, padding=22)
-    body.pack(fill="both", expand=True)
-    ttk.Label(body, text="尖塔复盘", font=("Microsoft YaHei UI", 21, "bold")).pack(anchor="w")
-    mod = search_game()
-    ready = review_ready(mod)
-    ttk.Label(
-        body, wraplength=570, foreground="#16634b" if ready else "#925619",
-        text="已开启静默录制。可以直接启动游戏。" if ready else "尚未开启录制。可以先看旧局摘要。录制请运行「首次开启记录.cmd」。",
-    ).pack(anchor="w", pady=(7, 16))
-    runs = list_runs()
-    labels = []
-    for path in runs:
-        try:
-            item = read_json(path)
-            ch = char_key((item.get("players") or [{}])[0].get("character"))
-            time = dt.datetime.fromtimestamp(path.stat().st_mtime).strftime("%m-%d %H:%M")
-            labels.append(f"{time}  {CHARACTERS.get(ch, ch or '未知角色')}  A{item.get('ascension','—')}  ·  {'通关' if item.get('win') else '未通关'}  ·  {path.stem}")
-        except (OSError, ValueError):
-            labels.append(path.name)
-    selector = ttk.Combobox(body, state="readonly", values=labels)
-    selector.pack(fill="x", pady=(0, 10))
-    if labels:
-        selector.current(0)
-    status = tk.StringVar(value="选择已结束的对局后生成复盘。生成的报告会在浏览器中打开。" if runs else "可用「选择 .run 文件」打开已有对局。")
-    buttons = ttk.Frame(body)
-    buttons.pack(fill="x")
-    bus = Queue()
-    pending = False
-
-    def report(path):
-        nonlocal pending
-        if pending:
-            return
-        pending = True
-        open_latest.config(state="disabled")
-        browse.config(state="disabled")
-        status.set("正在读取对局…")
-
-        def process():
-            try:
-                data = build_report(path, mod=mod, progress=lambda message: bus.put(("status", message)))
-                output = OUTPUT / "reports" / (re.sub(r"[^a-zA-Z0-9_.-]", "_", path.stem) + ".html")
-                export_report(data, output)
-                bus.put(("result", output))
-            except Exception:
-                bus.put(("error", traceback.format_exc(limit=4)))
-        threading.Thread(target=process, daemon=True).start()
-
-    def check():
-        nonlocal pending
-        while not bus.empty():
-            kind, item = bus.get()
-            if kind == "status":
-                status.set(item)
-                continue
-            pending = False
-            open_latest.config(state="normal" if runs else "disabled")
-            browse.config(state="normal")
-            if kind == "result":
-                status.set(f"已生成复盘。\n{item}")
-                webbrowser.open(item.as_uri())
-            else:
-                status.set("生成复盘失败。")
-                messagebox.showerror("生成复盘失败", item)
-        window.after(140, check)
-
-    def browse_run():
-        filename = filedialog.askopenfilename(filetypes=[("杀戮尖塔 2 历史", "*.run"), ("所有文件", "*.*")])
-        if filename:
-            report(Path(filename))
-
-    open_latest = ttk.Button(buttons, text="生成复盘", command=lambda: report(runs[selector.current()]), state="normal" if runs else "disabled")
-    open_latest.pack(side="left")
-    browse = ttk.Button(buttons, text="选择 .run 文件", command=browse_run)
-    browse.pack(side="left", padx=8)
-    ttk.Label(body, textvariable=status, wraplength=570, justify="left").pack(anchor="w", pady=16)
-    window.after(140, check)
-    window.mainloop()
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--setup", action="store_true")
-    parser.add_argument("--restore", action="store_true")
-    parser.add_argument("--run", type=Path)
-    parser.add_argument("--session", type=Path, action="append")
-    parser.add_argument("--advisor", type=Path, default=ADVISOR)
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--backend-output", type=Path)
-    args = parser.parse_args()
-    if args.setup or args.restore:
-        import tkinter as tk
-        from tkinter import messagebox
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            messagebox.showinfo("尖塔复盘", edit_recording(args.restore))
-        except Exception as exc:
-            messagebox.showerror("尖塔复盘", str(exc))
-            return 1
-        finally:
-            root.destroy()
-    elif args.run:
-        data = build_report(args.run, advisor=args.advisor, mod=search_game(), sessions_override=args.session, external=args.backend_output)
-        output = (args.output or OUTPUT / "reports" / f"{args.run.stem}.html").resolve()
-        export_report(data, output)
-        print(str(output))
-    else:
-        launch()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

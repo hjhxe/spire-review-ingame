@@ -33,14 +33,6 @@ def load(path):
             or not all(isinstance(data.get(key), list) for key in ("points", "decisions", "combat_drops", "model", "warnings"))
             or not has_model_estimates(data)):
         return None
-    from review_nodes import ancient_choice_results
-
-    recorded = {row.get("id"): row for row in data["decisions"] if isinstance(row, dict)}
-    for point in data["points"]:
-        if isinstance(point, dict) and point.get("review_category") == "ancient":
-            before = recorded.get(point.get("review_source"))
-            if before is not None and not before.get("ancient_options"):
-                point["choice_results"] = ancient_choice_results(before, point.get("choice_results", []), point.get("pwin"))
     return {**data, "from_cache": True}
 
 

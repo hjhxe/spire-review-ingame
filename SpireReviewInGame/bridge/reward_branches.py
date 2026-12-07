@@ -5,7 +5,6 @@ import numpy as np
 from spire import schema as s
 from spire.proto import card_content_key, fnv1a32, frame_problems, parse_frame
 from catalog_rules import card_add_effect
-from shop_branches import KNOWN_OWNED
 
 
 def _card_vars(frame, row):
@@ -99,7 +98,7 @@ def _owned_relic_ids(frame):
             if row[s.RelicCol.ZONE] == s.ItemZone.OWNED]
 
 
-def unmodelled_card_add(before, vocab, catalog=None, adds_card=True):
+def unmodelled_card_add(before, catalog, adds_card=True):
     """Whether an owned relic makes the rebuilt alternatives differ from the real game.
 
     The alternative frames keep the real choice's non-deck state and swap only the card.
@@ -107,14 +106,12 @@ def unmodelled_card_add(before, vocab, catalog=None, adds_card=True):
     added" (heal, gold, counters) is the same for every alternative, so it can be copied.
     A reaction that depends on which card it is (upgrade/enchant by type) cannot, and a
     skipped reward tells us nothing about what would have happened, so any reaction at all
-    is then unsafe.  With a catalog the answer comes from the relic's own description, so
-    new relics need no code change; without one, fall back to the legacy whitelist.
+    is then unsafe.  The answer comes from the relic's own catalog description; without a
+    catalog the rule is unknown, so refuse instead of guessing.
     """
-    owned = _owned_relic_ids(before)
     if catalog is None:
-        allowed = KNOWN_OWNED - {"BOOK_OF_FIVE_RINGS"}
-        return any(vocab.name("relic", relic_id) not in allowed for relic_id in owned)
-    effects = [card_add_effect(catalog, relic_id) for relic_id in owned]
+        return True
+    effects = [card_add_effect(catalog, relic_id) for relic_id in _owned_relic_ids(before)]
     if adds_card:
         return any(effect in (None, "conditional") for effect in effects)
     return any(effect is not False and effect is not None for effect in effects)
@@ -149,7 +146,7 @@ def reward_outcomes(before, after, chosen, vocab, catalog=None):
             return {}
     if chosen not in actions:
         return {}
-    if unmodelled_card_add(before, vocab, catalog, actions[chosen] is not None):
+    if unmodelled_card_add(before, catalog, actions[chosen] is not None):
         return {}
     if _outcome(before, after, actions[chosen]) != bytes(after.payload):
         return {}

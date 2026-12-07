@@ -41,8 +41,6 @@
 
 ## 目前不符合准则的地方（待改）
 
-- `SpireReviewInGame/bridge/saved_reports.py`：读取旧缓存时给"先古"节点补数据。应按格式版本失效，而不是迁移。
-- `SpireReviewInGame/bridge/reward_branches.py`：拿不到 catalog 时退回旧的遗物名单。应直接拒绝并说明原因。
 - `SpireReviewInGame/bridge/menu_branches.py`、`event_branches.py`：按遗物名、事件名写的分支。应收敛为"菜单类型 + 目录效果"的通用处理。
 - `SpireReviewInGame/bridge/review_nodes.py`：用中文文案前缀判断火堆行为。应改用动作类型或选项类型。
-- `SpireReviewInGame/bridge/review.py`：旧的桌面 / 网页导出入口已不可用，应删除。
+- `SpireReviewInGame/bridge/shop_branches.py`：两份遗物名单（能买哪些、拥有哪些才敢算）。应按目录判断。
