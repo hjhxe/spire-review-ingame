@@ -36,7 +36,9 @@ try {
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing
 
     if ($checksum) {
-        $expected = (Invoke-WebRequest -Uri $checksum.browser_download_url -UseBasicParsing).Content.Trim().Split()[0].ToLower()
+        $raw = Invoke-WebRequest -Uri $checksum.browser_download_url -UseBasicParsing
+        $text = if ($raw.Content -is [byte[]]) { [Text.Encoding]::ASCII.GetString($raw.Content) } else { [string]$raw.Content }
+        $expected = $text.Trim().Split()[0].ToLower()
         $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
         if ($actual -ne $expected) { throw "安装包校验失败：期望 $expected，实际 $actual。" }
         Write-Host '安装包校验通过。'
