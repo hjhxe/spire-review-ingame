@@ -57,6 +57,7 @@
 - `source/` 包含游戏内界面、录制和 SpireHost 扩展。
 - `SpireReviewInGame/bridge/` 包含分析、备选估值和复盘保存逻辑。
 - `tools/package_windows.py` 用于生成 Windows 安装 ZIP。
+- [设计准则](DESIGN.md) 说明取舍：录制数据只是测试样本，能力优先做成通用机制。
 
 项目在 `main` 分支维护。每个版本单独打标签并发布安装包，包内版本号从 Mod 清单读取。[构建说明](BUILDING.md) · [更新记录](CHANGELOG.md)
 
