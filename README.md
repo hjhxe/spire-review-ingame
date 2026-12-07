@@ -2,7 +2,7 @@
 
 **按自己的思路打完一局，再用 AI 复盘。** 尖塔复盘是《杀戮尖塔 2》的游戏内 Mod，让你保留自己探索、判断和做决定的乐趣，同时在打完后学习 AI 怎么处理同样的局面。
 
-**当前版本 `v0.10.6`** · Windows x64 · 游戏 `v0.114.0` · SpireAdvisor `1.7.4`
+**当前版本 `v0.10.7`** · Windows x64 · 游戏 `v0.114.0` · SpireAdvisor `1.7.4`
 
 ## 为什么做这个 Mod
 
@@ -20,19 +20,29 @@
 
 ## 安装
 
+### 一键安装（Windows）
+
+确认 SpireAdvisor 1.7.4、SpireNet v2.2 模型和带 `numpy`、`torch` 的 Python 3.11+ 已就绪，完全退出游戏，然后按 `Win+R`，粘贴下面这一行并回车。脚本会从 GitHub 下载最新安装包、校验并安装；结束前窗口会停住等你按回车。
+
+```text
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/hjhxe/spire-review-ingame/main/install.ps1 | iex"
+```
+
+以后新版本也用同一行命令：脚本总是安装最新发布的版本。
+
 ### 让 AI 帮你安装
 
 把下面整段复制给能操作你电脑的 AI Agent。它会下载依赖、完成安装，并验证能否打开复盘。
 
 ```text
-请在我的 Windows 电脑上安装「尖塔复盘 v0.10.6」。先确认《杀戮尖塔 2》版本是 v0.114.0，再按顺序完成以下步骤。
+请在我的 Windows 电脑上安装「尖塔复盘 v0.10.7」。先确认《杀戮尖塔 2》版本是 v0.114.0，再按顺序完成以下步骤。
 
 1. 下载 SpireAdvisor 1.7.4，把解压后的 SpireAdvisor 文件夹放进游戏的 mods 目录，在游戏内启用它。
    https://github.com/YuuLuo/spire-advisor/releases/tag/v1.7.4
 2. 下载 SpireNet v2.2 的六角色模型整包，把解压出的 .pt 文件放入 %LOCALAPPDATA%\SpireAdvisor\models\。
    https://github.com/YuuLuo/spirenet/releases/tag/v2.2
 3. 准备带 numpy 和 torch 的 Python 3.11 或更新版本。完全退出游戏，下载并解压尖塔复盘安装包，运行 Install-InGame-Review.cmd。
-   https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.6
+   https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.7
 
 请直接完成下载和安装，最后启动游戏，按 F4 验证复盘能打开。需要我亲自确认时，只告诉我当前要点哪里，等我完成后继续。
 ```
@@ -42,7 +52,7 @@
 1. **安装 SpireAdvisor。** 下载 `SpireAdvisor-v1.7.4-STS2-v0.114.0.zip`，解压后把 `SpireAdvisor` 文件夹放进游戏目录下的 `mods`。启动游戏，在设置中启用 Mod 和 SpireAdvisor。[SpireAdvisor 1.7.4 下载页](https://github.com/YuuLuo/spire-advisor/releases/tag/v1.7.4)
 2. **放入 SpireNet 模型。** 下载常玩的角色对应的 `.pt` 文件，也可以下载六角色整包。把解压得到的 `.pt` 文件放进 `%LOCALAPPDATA%\SpireAdvisor\models\`。在 SpireAdvisor 界面点「打开模型目录」也能找到它。后台模拟用的 SpireHost 已随尖塔复盘安装包提供。[SpireNet v2.2 下载页](https://github.com/YuuLuo/spirenet/releases/tag/v2.2)
 3. **准备 Python。** 使用 Python 3.11 或更新版本，并在同一个环境里安装 `numpy` 和 `torch`。有多个 Python 环境时，可以用 `SPIRE_REVIEW_PYTHON` 指定要用的 `python.exe`。
-4. **安装尖塔复盘。** 完全退出游戏，下载并解压 `SpireReview-InGame-v0.10.6.zip`，双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用 `SPIRE_REVIEW_GAME` 指定游戏目录。[尖塔复盘 v0.10.6 下载页](https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.6)
+4. **安装尖塔复盘。** 完全退出游戏，下载并解压 `SpireReview-InGame-v0.10.7.zip`，双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用 `SPIRE_REVIEW_GAME` 指定游戏目录。[尖塔复盘 v0.10.7 下载页](https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.7)
 
 ### 打开复盘
 
