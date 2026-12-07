@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 7
+REVISION = 8
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -143,7 +143,14 @@ def model_payload(frame, reference, schema):
     return bytes(payload)
 
 
-def public_key(frame, schema, *, omit_prompt_source=False):
+def public_key(frame, schema, *, omit_prompt_source=False, ignore_display=True):
+    """Digest of the public state used to find a recorded frame in the walk.
+
+    The headless host keeps the relic's own counter, but the game only refreshes the
+    *display* value it encodes when the UI does, so a display-only counter can differ
+    while the state is identical.  Leaving it out here lets the walk continue; the
+    decision itself is still verified byte-for-byte by :func:`exact_public_match`.
+    """
     start = schema.GLOBAL_OFFSET
     fields = frame.payload[start:start + 4 * len(frame.gvals)]
     if omit_prompt_source:
@@ -154,7 +161,11 @@ def public_key(frame, schema, *, omit_prompt_source=False):
     for table, rows, columns, _, _ in frame.directory:
         if rows:
             digest.update(struct.pack("<iii", int(table), int(rows), int(columns)))
-            digest.update(frame.table(int(table)).tobytes())
+            values = frame.table(int(table))
+            if ignore_display and int(table) == int(schema.Table.RELICS):
+                values = values.copy()
+                values[:, int(schema.RelicCol.COUNTER)] = -1
+            digest.update(values.tobytes())
     return digest.digest()
 
 
@@ -275,14 +286,16 @@ class RoomReplay:
             initial = self._native(backend, file, [])
             if initial is None:
                 continue
-            reached = self._follow_trace(backend, file, [], initial, trace, keys)
+            reached = self._follow_trace(backend, file, [], initial, trace, keys, target=target)
             if reached is not None and exact_public_match(reached[0], target, s):
                 return file, reached[1]
         return None
 
-    def _follow_trace(self, backend, file, prefix, current, trace, keys, steps=None):
+    def _follow_trace(self, backend, file, prefix, current, trace, keys, steps=None, target=None):
         s = backend.schema
         returns = review.reward_return_visits(trace, s)
+        if target is not None and exact_public_match(current, target, s):
+            return current, prefix
         position = (next_trace_position(current, trace, keys, s, 0, returns) if current.kind == s.Kind.REWARD
                     else max(trace_positions(current, keys, s), default=None))
         if position is None:
@@ -305,6 +318,8 @@ class RoomReplay:
                 steps.append((current, index))
             prefix.append(index)
             current = frame
+            if target is not None and exact_public_match(current, target, s):
+                return current, prefix
         return current, prefix
 
     def choices(self, backend, pending, following, session, serial, expected, folder, entries, logs):
