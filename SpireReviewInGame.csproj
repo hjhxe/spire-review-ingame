@@ -12,6 +12,9 @@
   <ItemGroup>
     <Compile Include="source/ReviewMod.cs" />
     <Compile Include="source/ReplayCheckpointRecorder.cs" />
+    <Compile Include="source/RewardActionRecorder.cs" />
+    <Compile Include="source/RelicEvidence.cs" />
+    <Reference Include="SpireAdvisor" HintPath="$(GameDir)/mods/SpireAdvisor/SpireAdvisor.dll" Private="false" />
     <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" Private="false" />
     <Reference Include="GodotSharp" HintPath="$(GameData)/GodotSharp.dll" Private="false" />
     <Reference Include="0Harmony" HintPath="$(GameData)/0Harmony.dll" Private="false" />

@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 11
+REVISION = 16
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -84,6 +84,7 @@ class ReplayProcess:
             if response is None:
                 raise EOFError
             response = json.loads(response)
+            self.evidence = response.get("evidence")
             return base64.b64decode(response["frame"], validate=True) if response.get("frame") else None
         except (OSError, Empty, EOFError, ValueError) as exc:
             self.failed = True
@@ -126,42 +127,13 @@ def trailer_entries(frame, schema):
     return entries
 
 
-def model_payload(frame, reference, schema):
-    """Pad a replay frame with the reference's extra tables when they are empty.
-
-    The recorder writes a fixed superset of trailer tables, so a replay frame can
-    carry fewer tables even though the state is identical.  Adding the missing
-    tables is only safe while they are empty; a missing table with rows carries
-    data the replay did not produce, so the frames cannot be compared.
-    """
-    count = int(frame.header[schema.H.N_TABLES])
-    wanted = int(reference.header[schema.H.N_TABLES])
-    if count == wanted:
-        return bytes(frame.payload)
-    if count > wanted:
-        return None
-    present = {kind for kind, _, _, _, _ in trailer_entries(frame, schema)}
-    missing = [entry for entry in trailer_entries(reference, schema) if entry[0] not in present]
-    if count + len(missing) != wanted or any(rows for _, rows, _, _, _ in missing):
-        return None
-    from spire.proto import fnv1a32
-
-    payload = bytearray(frame.payload)
-    for kind, rows, columns, _, _ in missing:
-        payload.extend(struct.pack("<iiiiI", kind, 0, columns, len(payload) + schema.DIR_STRIDE * 4, fnv1a32(b"")))
-    struct.pack_into("<i", payload, schema.H.N_TABLES * 4, wanted)
-    struct.pack_into("<i", payload, schema.H.FRAME_BYTES * 4, len(payload))
-    return bytes(payload)
+def complete_layout(frame, reference, schema):
+    return [(k, c) for k, _, c, _, _ in trailer_entries(frame, schema)] == [
+        (k, c) for k, _, c, _, _ in trailer_entries(reference, schema)]
 
 
-def public_key(frame, schema, *, omit_prompt_source=False, ignore_display=True):
-    """Digest of the public state used to find a recorded frame in the walk.
-
-    The headless host keeps the relic's own counter, but the game only refreshes the
-    *display* value it encodes when the UI does, so a display-only counter can differ
-    while the state is identical.  Leaving it out here lets the walk continue; the
-    decision itself is still verified byte-for-byte by :func:`exact_public_match`.
-    """
+def public_key(frame, schema, *, omit_prompt_source=False):
+    """Index candidates by their public state. Final matches verify the entire frame."""
     start = schema.GLOBAL_OFFSET
     fields = frame.payload[start:start + 4 * len(frame.gvals)]
     if omit_prompt_source:
@@ -173,9 +145,6 @@ def public_key(frame, schema, *, omit_prompt_source=False, ignore_display=True):
         if rows:
             digest.update(struct.pack("<iii", int(table), int(rows), int(columns)))
             values = frame.table(int(table))
-            if ignore_display and int(table) == int(schema.Table.RELICS):
-                values = values.copy()
-                values[:, int(schema.RelicCol.COUNTER)] = -1
             digest.update(values.tobytes())
     return digest.digest()
 
@@ -224,50 +193,15 @@ def next_trace_position(frame, trace, keys, schema, start, returns=()):
     return position
 
 
-def same_public_state(left, right, schema):
-    """Compare the base tables and the trailers the replay actually produces.
-
-    The recorder may write trailer tables the installed encoder cannot reproduce.
-    Those are left out of the comparison; the model call afterwards decides whether
-    the frame is usable at all (it rejects frames whose table set is too small).
-    The display-only relic counter is ignored because the headless host never
-    refreshes it.
-    """
-    if list(left.gvals) != list(right.gvals):
-        return False
-    right_tables = {int(table): (rows, columns) for table, rows, columns, _, _ in right.directory}
-    for table, rows, columns, _, _ in left.directory:
-        if not rows:
-            continue
-        expected = right_tables.get(int(table))
-        if expected != (rows, columns):
-            return False
-        left_rows, right_rows = left.table(int(table)), right.table(int(table))
-        if int(table) == int(schema.Table.RELICS):
-            left_rows = left_rows.copy()
-            right_rows = right_rows.copy()
-            left_rows[:, int(schema.RelicCol.COUNTER)] = -1
-            right_rows[:, int(schema.RelicCol.COUNTER)] = -1
-        if left_rows.tobytes() != right_rows.tobytes():
-            return False
-    right_trailers = {kind: (rows, columns, offset)
-                      for kind, rows, columns, offset, _ in trailer_entries(right, schema)}
-    for kind, rows, columns, offset, _ in trailer_entries(left, schema):
-        expected = right_trailers.get(kind)
-        if expected is None or expected[0] != rows or expected[1] != columns:
-            return False
-        if left.payload[offset:offset + rows * columns * 4] != \
-                right.payload[expected[2]:expected[2] + rows * columns * 4]:
-            return False
-    return True
-
-
 def exact_public_match(frame, recorded, schema):
-    if frame.vocab_hash != recorded.vocab_hash:
+    if frame.vocab_hash != recorded.vocab_hash or frame.kind != recorded.kind:
         return False
-    if frame.payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]:
-        return True
-    return same_public_state(frame, recorded, schema)
+    if not frame.gvals[schema.G.IN_COMBAT]:
+        evidence = getattr(frame, "relic_digest", None)
+        if not evidence or evidence != getattr(recorded, "relic_digest", None):
+            return False
+    # Directory, hashes, all rows and every auxiliary table are inside this range.
+    return frame.payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]
 
 
 def selected_cards(steps, schema, vocab, names):
@@ -299,6 +233,7 @@ class RoomReplay:
             self.client = DesktopReplay(engine or ENGINE)
         else:
             self.client = ReplayProcess(engine or ENGINE)
+        self.ledger = None
         self.floors = {}
         self.checkpoints = defaultdict(list)
         if self.directory is not None:
@@ -312,13 +247,17 @@ class RoomReplay:
 
     def _native(self, backend, file, actions, fork=-1, seed=0):
         payload = self.client.request(file, actions, int(backend.engine.model.reset_flags), fork, seed)
-        return backend.decode(payload) if payload is not None else None
+        if payload is None:
+            return None
+        from reward_actions import certified_frame
+        return certified_frame(backend.decode(payload), getattr(self.client, "evidence", None), backend)
 
     def _trace(self, backend, folder, entries, logs, floor):
         key = folder.name, floor
         if key not in self.floors:
             self.floors[key] = [(serial, frame, action) for serial, _, _, frame, _, action
-                               in review.recorded_decisions(folder, entries, backend, logs)]
+                               in review.recorded_decisions(folder, entries, backend, logs,
+                                                               ledger=self.ledger, vocab=backend.vocab())]
         return self.floors[key]
 
     def _locate(self, backend, target, observed, folder, entries, logs):
@@ -387,7 +326,11 @@ class RoomReplay:
             legal = [i for i, row in enumerate(before.table(s.Table.ACTIONS)) if row[s.ActionCol.VERB] in verbs]
         if len(legal) < 2 or picked not in legal:
             return []
-        observed["replay_status"] = "录制画面未能与房间存档对齐"
+        observed["alternatives_blocked"] = True
+        if not getattr(before, "relic_digest", None):
+            observed["replay_status"] = "缺少本次选择的遗物状态记录，备选未估值"
+            return []
+        observed["replay_status"] = "选择前的遗物状态或局面未与录像对齐，备选未估值"
         location = self._locate(backend, before, observed, folder, entries, logs)
         yield
         if location is None:
@@ -415,7 +358,7 @@ class RoomReplay:
         key = f"{session}:native:{serial}"
         backend.engine.games[key] = context
         try:
-            real_payload = model_payload(actual, following, s) or bytes(actual.payload)
+            real_payload = bytes(actual.payload)
             real_eval = backend.evaluate(backend.decode(real_payload), real_payload, key, serial, picked, True, expected)
             played_win = review.probability(real_eval.get("pwin"))
             if played_win is None or real_eval.get("model") != observed["model"]:
@@ -449,7 +392,9 @@ class RoomReplay:
                 if outcomes and len(scores) == SAMPLES:
                     item["outcomes"] = outcomes
                 choices.append(item)
-            observed["replay_status"] = "房间重放已核对实选" if all(item["win"] is not None for item in choices) else "部分备选未完成房间重放"
+            status = ("房间重放已核对实选" if all(item["win"] is not None for item in choices)
+                      else "部分备选未完成房间重放")
+            observed["replay_status"] = status
             return sorted(choices, key=lambda item: (item["win"] is not None, item["win"] or 0), reverse=True)
         finally:
             backend.engine.games.pop(key, None)
@@ -498,7 +443,10 @@ class RoomReplay:
             frame = self._native(backend, file, actions, fork=len(prefix), seed=seed)
             if frame is None:
                 return None
-            payload = model_payload(frame, reference, s) or bytes(frame.payload)
+            if (not complete_layout(frame, reference, s) or
+                    (not frame.gvals[s.G.IN_COMBAT] and not getattr(frame, "relic_digest", None))):
+                return None
+            payload = bytes(frame.payload)
             result = backend.evaluate(backend.decode(payload), payload, key, serial, actions[-1], True, expected)
             if result.get("model") != model:
                 return None

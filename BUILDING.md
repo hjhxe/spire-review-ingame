@@ -1,6 +1,6 @@
 # 构建 Windows 安装包
 
-准备 Windows x64、《杀戮尖塔 2》v0.114.0、Git、Python 3.11 或更新版本、.NET 9 SDK，以及单独解压的 **Windows x64 .NET 9 Runtime**。v0.10.7 的安装包使用 Runtime 9.0.23。
+准备 Windows x64、《杀戮尖塔 2》v0.114.0、Git、Python 3.11 或更新版本、.NET 9 SDK，以及单独解压的 **Windows x64 .NET 9 Runtime**。v0.10.8 的安装包使用 Runtime 9.0.23。
 
 以下命令在仓库根目录的 PowerShell 中执行。将 `$game` 和 `$runtime` 指向实际位置。
 
@@ -18,6 +18,8 @@ if ($commit -ne '192d5c650e8156481db515c67fc5fa182e6c7a13') {
     throw "Unexpected SpireNet revision $commit"
 }
 git -C $upstream apply (Join-Path $PWD 'third_party/spirenet-room-replay.patch')
+git -C $upstream apply (Join-Path $PWD 'third_party/advisor-1.7.4-observation.patch')
+Copy-Item .\source\RelicEvidence.cs (Join-Path $upstream 'host/SpireHost.Search/')
 Copy-Item .\source\RoomCheckpointReplay.cs (Join-Path $upstream 'host/SpireHost.Search/')
 python (Join-Path $upstream 'host/tools/prepare_game_dir.py') $game
 & (Join-Path $upstream 'host/make-publicized.ps1')

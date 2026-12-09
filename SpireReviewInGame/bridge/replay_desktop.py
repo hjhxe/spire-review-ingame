@@ -135,6 +135,7 @@ class DesktopReplay:
                 raise RuntimeError("桌面重放程序未返回结果")
             if result.get("error"):
                 raise RuntimeError(result["error"])
+            self.evidence = result.get("evidence")
             return base64.b64decode(result["frame"], validate=True) if result.get("frame") else None
         except (EOFError, OSError, ValueError, RuntimeError) as exc:
             self._fail(str(exc))
@@ -188,7 +189,7 @@ def worker(job, directory):
             except RuntimeError as exc:
                 send(outbox, {"error": str(exc)})
                 return
-            send(outbox, {"frame": base64.b64encode(data).decode("ascii") if data else None})
+            send(outbox, {"frame": base64.b64encode(data).decode("ascii") if data else None, "evidence": replay.evidence})
     except (OSError, EOFError):
         return
     finally:

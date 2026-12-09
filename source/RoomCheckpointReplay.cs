@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using SpireReview.Protocol;
 using SpireHost.Driver;
 using SpireHost.Obs;
 using SpireHost.Obs.Encoding;
@@ -31,6 +32,7 @@ public static class RoomCheckpointReplay
                 encoder.Options = EncoderOptions.FromResetFlags(flags, 0, -1);
                 int step = 0;
                 byte[]? frame = null;
+                RelicEvidence? evidence = null;
                 string? error = null;
                 var policy = new ReplayPolicy(decision =>
                 {
@@ -38,14 +40,21 @@ public static class RoomCheckpointReplay
                     if (step == prefix.Length)
                     {
                         frame = encoder.Payload.ToArray();
+                        if (frame[64 + 19 * 4] == 0 && decision.Episode.Run.Players.Count == 1)
+                            evidence = RelicEvidence.Capture(decision.Episode.Run.Players[0]);
                         throw new PolicyStopException("captured room decision");
                     }
                     if (step == fork)
                     {
                         var before = encoder.Payload.ToArray();
+                        var player = before[64 + 19 * 4] == 0 && decision.Episode.Run.Players.Count == 1
+                            ? decision.Episode.Run.Players[0] : null;
+                        var relicsBefore = player is null ? null : RelicEvidence.Capture(player);
                         Resampler.Rerandomise(decision.Episode, encoder, seed, PileOrder.Canonical, resampleMacroState: true);
                         encoder.EncodeDecision(decision, 1, step, 0);
-                        if (!SearchExtension.SameFrame(encoder.Payload, before))
+                        var relicsAfter = player is null ? null : RelicEvidence.Capture(player);
+                        if (!SearchExtension.SameFrame(encoder.Payload, before) ||
+                            (player is not null && (relicsBefore is null || relicsBefore.digest != relicsAfter?.digest)))
                         {
                             error = "resampling changed the visible position";
                             throw new PolicyStopException(error);
@@ -63,7 +72,7 @@ public static class RoomCheckpointReplay
                 var options = new EpisodeOptions { AutoSingle = false, AutoGold = false, AllowAbandon = false,
                     MaxPolicyDecisions = prefix.Length + 2 };
                 var result = session.RunEpisode(spec, policy, options);
-                Respond(output, frame, error ?? (frame is null ? result.Abort?.Signature ?? "run ended before next decision" : null));
+                Respond(output, frame, error ?? (frame is null ? result.Abort?.Signature ?? "run ended before next decision" : null), evidence);
             }
             catch (Exception exception)
             {
@@ -73,9 +82,9 @@ public static class RoomCheckpointReplay
         return 0;
     }
 
-    private static void Respond(TextWriter output, byte[]? frame, string? error)
+    private static void Respond(TextWriter output, byte[]? frame, string? error, RelicEvidence? evidence = null)
     {
-        output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { frame, error }));
+        output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { frame, error, evidence }));
     }
 
     private sealed class ReplayPolicy(Func<Decision, int> decide) : IPolicy

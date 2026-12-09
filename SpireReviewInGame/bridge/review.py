@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import reward_actions
 import struct
 import subprocess
 import sys
@@ -590,63 +591,16 @@ def capture_branch_context(backend, session):
 
 
 def iter_choice_scores(backend, pending, following, session, serial, expected, replay=None, folder=None, entries=(), logs=None):
-    from event_branches import event_outcomes
-    from review_nodes import clean_choice
-    from reward_branches import reward_outcomes
-    from shop_branches import shop_outcomes
-
-    before, picked, labels, observed, context, menus, opener = pending
-    if replay is not None:
-        try:
-            native = yield from replay.choices(backend, pending, following, session, serial, expected, folder, entries, logs)
-        except (OSError, ValueError, IndexError, KeyError, RuntimeError):
-            observed["replay_status"] = replay.client.error or "房间重放未完成"
-        else:
-            if any(item["win"] is not None and not item["played"] for item in native):
-                return native
-    vocab = backend.vocab()
-    s = backend.schema
-    if before.kind == s.Kind.REST:
-        options = {}
-    elif before.kind == s.Kind.SHOP:
-        options = shop_outcomes(before, following, picked, vocab, backend.engine.model.catalog)
-    elif before.kind == s.Kind.CARD_REWARD:
-        options = reward_outcomes(before, following, picked, vocab,
-                                  getattr(getattr(backend.engine, "model", None), "catalog", None),
-                                  opener)
-    else:
-        options = event_outcomes(before, following, picked, vocab)
-    choices = []
-    names = game_choice_titles(backend.mod.parent.parent)
-    key = f"{session}:choices:{serial}"
-    backend.engine.games[key] = context
-    try:
-        for index, payload in options.items():
-            frame = backend.decode(payload)
-            result = backend.evaluate(frame, payload, key, serial, index, True, expected)
-            score = probability(result.get("pwin"))
-            if score is None or result.get("model") != observed["model"]:
-                return []
-            ancient = before.kind == s.Kind.EVENT and before.gvals[s.G.EVENT_FLAGS] & s.EventFlag.ANCIENT
-            label = (None if ancient else labels.get(index)) or branch_label(before, index, s, vocab, names)
-            if before.kind == s.Kind.EVENT:
-                label = clean_choice(label)
-            choice = dict(label=label, win=score, played=index == picked)
-            outcome = choice_outcome(observed, frame, s, vocab, names)
-            if outcome is not None:
-                choice["outcomes"] = [outcome]
-            choices.append(choice)
-            yield
-        from menu_branches import additional_scores
-
-        yield from additional_scores(backend, before, following, picked, observed, menus, key, serial, expected, choices)
-    finally:
-        backend.engine.games.pop(key, None)
-    if len(choices) < 2 or not any(choice.get("played") for choice in choices):
+    observed = pending[3]
+    if replay is None:
+        observed["replay_status"] = "缺少可验证的房间重放，备选未估值"
         return []
-    if observed.get("replay_status"):
-        observed["replay_status"] += "；备选由录制画面重建"
-    return sorted(choices, key=lambda item: item["win"], reverse=True)
+    try:
+        return (yield from replay.choices(backend, pending, following, session, serial, expected,
+                                          folder, entries, logs))
+    except (OSError, ValueError, IndexError, KeyError, RuntimeError):
+        observed["replay_status"] = replay.client.error or "房间重放未完成，备选未估值"
+        return []
 
 
 def iter_route_scores(backend, frame, choices, picked, row, context, expected):
@@ -676,7 +630,7 @@ def finish_scores(work):
             return completion.value
 
 
-def recorded_decisions(folder, entries, backend, logs, errors=None):
+def recorded_decisions(folder, entries, backend, logs, errors=None, ledger=None, vocab=None):
     used = defaultdict(int)
     for path, serial, kind, automatic in entries:
         try:
@@ -685,6 +639,8 @@ def recorded_decisions(folder, entries, backend, logs, errors=None):
             if errors is not None and len(errors) < 3:
                 errors.append(f"有画面无法读取（{type(exc).__name__}）。")
             continue
+        if ledger is not None:
+            frame = ledger.attach(frame, folder.name, serial, backend, vocab)
         key = (folder.name, int(frame.step_id), kind)
         matches = logs.get(key, ())
         actual = {}
@@ -692,7 +648,10 @@ def recorded_decisions(folder, entries, backend, logs, errors=None):
             actual = matches[used[key]]
             used[key] += 1
         chosen = actual.get("chosen", -1)
-        yield serial, kind, automatic, frame, actual, chosen if isinstance(chosen, int) else -1
+        chosen = chosen if isinstance(chosen, int) else -1
+        if ledger is not None and kind in ("REWARD", "CARDREWARD"):
+            chosen = ledger.resolve(frame, folder.name, serial, chosen, backend.schema, vocab)
+        yield serial, kind, automatic, frame, actual, chosen
 
 
 def reward_return_visits(trace, schema):
@@ -775,7 +734,8 @@ def menu_openers(records):
     return result
 
 
-def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None):
+def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
+                ledger=None, ledger_vocab=None):
     from route_branches import route_choices
 
     game_dir = backend.mod.parent.parent if getattr(backend, "mod", None) else None
@@ -783,7 +743,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
     tracker = tracker or folder.name
     if entries:
         schema = backend.schema
-        records = list(recorded_decisions(folder, entries, backend, logs, errors))
+        records = list(recorded_decisions(folder, entries, backend, logs, errors,
+                                          ledger=ledger, vocab=ledger_vocab))
         previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
         openers = menu_openers(records)
         previous = -1
@@ -944,14 +905,15 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
             yield row, jobs
 
 
-def process_frames(sessions, backend, advisor, expected, progress):
+def process_frames(sessions, backend, advisor, expected, progress, ledger=None, ledger_vocab=None):
     logs = picked_actions(advisor, sessions)
     rows = []
     errors = []
     groups = {folder: frame_files(folder) for folder in sessions}
     total = sum(map(len, groups.values()))
     for folder, entries in groups.items():
-        for row, _ in scan_frames(folder, entries, backend, logs, expected, errors):
+        for row, _ in scan_frames(folder, entries, backend, logs, expected, errors,
+                                  ledger=ledger, ledger_vocab=ledger_vocab):
             rows.append(row)
             if len(rows) == 1 or len(rows) % 15 == 0 or len(rows) == total:
                 progress(f"正在分析 {len(rows)} / {total} 个决策画面…")
@@ -1019,18 +981,27 @@ def build_report(run_path, *, advisor=ADVISOR, mod=None, sessions_override=None,
     sessions = sessions_override if sessions_override is not None else find_sessions(run, run_path, advisor / "frames")
     warnings = []
     rows = []
+    ledger = reward_actions.load(OUTPUT / "reward-actions.jsonl", run)
     if sessions:
         try:
             backend = SpireNetBackend(mod, advisor / "models")
-            rows, warnings = process_frames(sessions, backend, advisor, name, progress)
+            ledger_vocab = None
+            try:
+                from spire.vocab import Vocab
+                ledger_vocab = Vocab.load(backend.mod / "vocab/vocab.json")
+            except Exception:
+                pass
+            rows, warnings = process_frames(sessions, backend, advisor, name, progress,
+                                            ledger=ledger, ledger_vocab=ledger_vocab)
         except Exception as exc:
             warnings.append(f"录制存在，无法启动分析后端（{type(exc).__name__}: {exc}）。")
     else:
         warnings.append("这局没有匹配的决策录制。")
-    return assemble_report(run, run_path, history, sessions, rows, warnings)
+    return assemble_report(run, run_path, history, sessions, rows, warnings,
+                           ledger.labels(game_choice_titles(mod.parent.parent) if mod else {}))
 
 
-def assemble_report(run, run_path, history, sessions, rows, warnings):
+def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log=()):
     from review_nodes import timeline as review_timeline
 
     warnings = list(warnings)
@@ -1053,7 +1024,7 @@ def assemble_report(run, run_path, history, sessions, rows, warnings):
         title=f"{CHARACTERS.get(name, asset_name(player.get('character')) or '对局')} · A{run.get('ascension', '—')}",
         result="弃局" if run.get("was_abandoned") else "通关" if run.get("win") else "未通关",
         date=stamp, version=run.get("build_id") or "", points=points,
-        history=history, decisions=rows, battles=battles, warnings=warnings,
+        history=history, decisions=rows, battles=battles, warnings=warnings, rewards=reward_log,
         model=sorted({row["model"] for row in rows if row["model"]}),
         sessions=[folder.name for folder in sessions],
         run_drops=drops(points), combat_drops=drops(rows, combat_only=True),

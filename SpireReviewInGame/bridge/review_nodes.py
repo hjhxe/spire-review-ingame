@@ -62,6 +62,14 @@ def _point(before, after, label, kind):
         ]
     if kind == "choice" and before["kind"] not in {"CARDREWARD", "BUNDLE"}:
         result["effects"] = effects(before, after)
+    played = next((option for option in result["choice_results"]
+                   if option.get("played") and option.get("win") is not None), None)
+    if played is not None:
+        # The node's result must be the same estimate as the played option; a
+        # transient display frame may otherwise leave the two inconsistent.
+        result["pwin"] = played["win"]
+        if after.get("model"):
+            result["model"] = after["model"]
     return result
 
 

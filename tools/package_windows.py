@@ -37,6 +37,7 @@ def main():
         Path(MOD, manifest.name): manifest,
         Path(MOD, f"{MOD}.dll"): args.mod_dll,
         ENGINE / "prepare_game_dir.py": host / "tools/prepare_game_dir.py",
+        ENGINE / "SpireAdvisor-LICENSE.txt": ROOT / "third_party/SpireAdvisor-LICENSE.txt",
         ENGINE / "SpireHost-LICENSE.txt": ROOT / "third_party/SpireNet-LICENSE.txt",
     }
     for path in (ROOT / MOD / "bridge").glob("*.py"):

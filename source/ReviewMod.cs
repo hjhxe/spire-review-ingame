@@ -40,16 +40,25 @@ public static class Entry
             await game.GameStartupComplete;
             var folder = Path.GetDirectoryName(typeof(Entry).Assembly.Location)
                 ?? throw new InvalidOperationException("找不到复盘 Mod 文件夹。");
+            var dataDirectory = Path.Combine(System.Environment.GetFolderPath(
+                System.Environment.SpecialFolder.LocalApplicationData), "SpireReview");
             ReplayCheckpointRecorder? checkpoints = null;
             try
             {
-                var directory = Path.Combine(System.Environment.GetFolderPath(
-                    System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "checkpoints");
-                checkpoints = new ReplayCheckpointRecorder(directory, typeof(GodotFileIo));
+                checkpoints = new ReplayCheckpointRecorder(Path.Combine(dataDirectory, "checkpoints"), typeof(GodotFileIo));
             }
             catch (Exception error)
             {
                 GD.PushWarning("[SpireReview] 房间存档录制启动失败：" + error.Message);
+            }
+            RewardActionRecorder? rewards = null;
+            try
+            {
+                rewards = new RewardActionRecorder(dataDirectory);
+            }
+            catch (Exception error)
+            {
+                GD.PushWarning("[SpireReview] 奖励动作录制启动失败：" + error.Message);
             }
             var view = new ReviewView(tree, new ReviewWorker(folder), checkpoints);
             tree.ProcessFrame += view.Tick;
@@ -58,6 +67,7 @@ public static class Entry
                 tree.ProcessFrame -= view.Tick;
                 view.Dispose();
                 checkpoints?.Dispose();
+                rewards?.Dispose();
             };
             GD.Print("[SpireReview] Game review overlay ready (F4).");
         }
@@ -632,7 +642,9 @@ internal sealed class ReviewView : IDisposable
 
         _points = tab == Tab.Curve ? report.Points : report.Decisions.Where(row => row.Combat).ToList();
         _chartCaption.Text = _points.Any(row => row.Pwin.HasValue)
-            ? "虚线表示录制或估值不连续。"
+            ? tab == Tab.Combat
+                ? "虚线表示录制或估值不连续；竖线分隔不同战斗。"
+                : "虚线表示录制或估值不连续。"
             : "这局没有可画胜率曲线的录制。";
         if (tab == Tab.Curve)
             FillReviewList(revealSelection: !preserveListScroll);
@@ -877,6 +889,8 @@ internal sealed class ReviewView : IDisposable
             yield return pos.ShopPurchases.Count == 0 ? "本次没有记录到成交。" : "本次成交  " + string.Join("、", pos.ShopPurchases);
         if (pos.Effects.Count > 0)
             yield return "实际效果  " + string.Join("、", pos.Effects);
+        if (pos.ReplayStatus.Length > 0)
+            yield return "备选说明  " + pos.ReplayStatus;
         if (pos.ChoiceResults.Count == 0)
             yield break;
         yield return "";
@@ -965,16 +979,32 @@ internal sealed class ReviewView : IDisposable
             _chart.DrawString(_font, new Vector2(0, y + 5), $"{value * 100:0}%", fontSize: 14, modulate: Muted);
         }
         Position? previous = null;
+        Position? previousPoint = null;
         var previousX = 0f;
         var previousY = 0f;
+        var previousPointX = 0f;
         var missed = false;
         for (var i = 0; i < _points.Count; i++)
         {
             var item = _points[i];
             var x = X(i);
+            if (_tab == Tab.Combat && previousPoint is not null &&
+                (previousPoint.Floor != item.Floor || previousPoint.Won != item.Won))
+            {
+                var boundary = (previousPointX + x) / 2f;
+                // Same low-contrast family as the grid; the separator should be
+                // readable without competing with the curve or the selection mark.
+                _chart.DrawLine(new Vector2(boundary, 9), new Vector2(boundary, _chart.Size.Y - 28), Line, 1f);
+            }
             if (item.Id == _positionId)
                 _chart.DrawLine(new Vector2(x, 9), new Vector2(x, _chart.Size.Y - 28), Muted, 1);
-            if (item.Pwin is not { } value) { missed = true; continue; }
+            if (item.Pwin is not { } value)
+            {
+                previousPoint = item;
+                previousPointX = x;
+                missed = true;
+                continue;
+            }
             var y = Y(value);
             if (previous is not null && (_tab != Tab.Combat || previous.Floor == item.Floor && previous.Won == item.Won))
             {
@@ -990,6 +1020,8 @@ internal sealed class ReviewView : IDisposable
             previous = item;
             previousX = x;
             previousY = y;
+            previousPoint = item;
+            previousPointX = x;
             missed = false;
         }
         var marks = Math.Min(8, _points.Count);
@@ -1121,6 +1153,8 @@ internal sealed class RunChoice
     public bool Captured { get; set; }
 }
 
+internal sealed record RewardLine(int Floor, string Label);
+
 internal sealed class Report
 {
     public string Title { get; set; } = "";
@@ -1128,6 +1162,7 @@ internal sealed class Report
     public string Date { get; set; } = "";
     public string Version { get; set; } = "";
     [JsonPropertyName("saved_at")] public string SavedAt { get; set; } = "";
+    public List<RewardLine> Rewards { get; set; } = new();
     [JsonPropertyName("from_cache")] public bool FromCache { get; set; }
     public List<string> Model { get; set; } = new();
     public List<Position> Points { get; set; } = new();
@@ -1145,6 +1180,7 @@ internal sealed class Position
     [JsonPropertyName("review_kind")] public string ReviewKind { get; set; } = "";
     [JsonPropertyName("review_category")] public string ReviewCategory { get; set; } = "";
     [JsonPropertyName("review_before")] public double? ReviewBefore { get; set; }
+    [JsonPropertyName("replay_status")] public string ReplayStatus { get; set; } = "";
     [JsonPropertyName("shop_purchases")] public List<string> ShopPurchases { get; set; } = new();
     public List<string> Effects { get; set; } = new();
     [JsonPropertyName("gold_before")] public int? GoldBefore { get; set; }

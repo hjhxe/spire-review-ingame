@@ -27,6 +27,11 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
 
     character = review.char_key((run.get("players") or [{}])[0].get("character"))
     recording = review.RecordingBackend(mod)
+    ledger = review.reward_actions.load(review.OUTPUT / "reward-actions.jsonl", run)
+    reward_log = ledger.labels(review.game_choice_titles(mod.parent.parent))
+    vocab = recording.vocab()
+    if replay is not None:
+        replay.ledger = ledger
     logs = review.picked_actions(advisor, sessions)
     errors = []
     rows = {}
@@ -36,7 +41,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
         entries = review.frame_files(folder)
         files = {entry[1]: entry for entry in entries}
         floors = defaultdict(list)
-        for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors):
+        for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors, ledger=ledger, ledger_vocab=vocab):
             rows[row["id"]] = row
             floors[row["floor"]].append(files[row["serial"]])
             if len(rows) % 250 == 0:
@@ -45,7 +50,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
             groups[(floor, folder)] = floor_entries
 
     def report(complete=False):
-        result = review.assemble_report(run, run_path, history, sessions, list(rows.values()), errors)
+        result = review.assemble_report(run, run_path, history, sessions, list(rows.values()), errors, reward_log)
         if complete and replay is not None:
             if not replay.client.failed:
                 result["room_replay_revision"] = room_replay.REVISION
@@ -58,7 +63,8 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     progress("已显示录制中的估值，正在启动模型…")
     backend = review.SpireNetBackend(mod, advisor / "models")
     scans = {key: review.scan_frames(key[1], entries, backend, logs, character, errors,
-                                     tracker=f"{key[1].name}:floor:{key[0]}", defer=True, replay=replay)
+                                     tracker=f"{key[1].name}:floor:{key[0]}", defer=True, replay=replay,
+                                     ledger=ledger, ledger_vocab=vocab)
              for key, entries in groups.items()}
     alternatives = {}
     by_floor = defaultdict(deque)

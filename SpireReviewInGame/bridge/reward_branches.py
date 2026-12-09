@@ -121,7 +121,7 @@ def unmodelled_card_add(before, catalog, adds_card=True):
     effects = [card_add_effect(catalog, relic_id) for relic_id in _owned_relic_ids(before)]
     if adds_card:
         return any(effect in (None, "conditional") for effect in effects)
-    return any(effect is not False and effect is not None for effect in effects)
+    return any(effect is not False for effect in effects)
 
 
 def reward_outcomes(before, after, chosen, vocab, catalog=None, opener=None):

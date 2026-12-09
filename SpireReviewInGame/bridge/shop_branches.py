@@ -77,19 +77,44 @@ def _removed_card(before, after):
     return removed[0] if len(removed) == 1 and not counts else None
 
 
+def purchase_gold(before_gold, after_gold, price, actual_price, adds_card, actual_adds_card):
+    """Gold after a purchase, preserving the real purchase's non-price gain.
+
+    Buying a card can trigger gold-granting relics (for example "whenever you add
+    a card, gain 15 Gold").  The real aftermath already contains that gain; for an
+    alternative card only the price differs.  A purchase that does not add a card
+    keeps the plain before - price rule.
+    """
+    if adds_card and actual_adds_card:
+        return after_gold + actual_price - price
+    return before_gold - price
+
+
 def _shop_frame(before, template, selected, removed, vocab, sold_option=None):
     seats = rows_with_vars(before, s.Table.SEATS)
     seat = seats[0][0]
     options = rows_with_vars(before, s.Table.OPTIONS)
     items = {table: rows_with_vars(before, table) for table in ITEM_COLUMNS}
     run = before.pub_run.copy()
+    before_gold = int(seat[s.SeatCol.GOLD])
+    after_gold = int(template.table(s.Table.SEATS)[0, s.SeatCol.GOLD])
+    actual_option = before.table(s.Table.OPTIONS)[sold_option] if sold_option is not None else None
+    actual_price = int(actual_option[s.OptionCol.PRICE]) if actual_option is not None else 0
+    actual_section = (vocab.name("shop_section", int(actual_option[s.OptionCol.KEY_ID]))
+                      if actual_option is not None else "")
+    actual_adds_card = (actual_option is not None and actual_section != "CARD_REMOVAL" and
+                        int(actual_option[s.OptionCol.REF_TABLE]) == s.Table.CARDS)
     sold_flags = 0
     if sold_option is not None:
         sold_flags = int(template.table(s.Table.OPTIONS)[sold_option][s.OptionCol.FLAGS])
     if selected is not None:
         selected_option = options[selected][0]
-        seat[s.SeatCol.GOLD] -= selected_option[s.OptionCol.PRICE]
+        price = int(selected_option[s.OptionCol.PRICE])
         section = vocab.name("shop_section", int(selected_option[s.OptionCol.KEY_ID]))
+        adds_card = (section != "CARD_REMOVAL" and
+                     int(selected_option[s.OptionCol.REF_TABLE]) == s.Table.CARDS)
+        seat[s.SeatCol.GOLD] = purchase_gold(before_gold, after_gold, price, actual_price,
+                                             adds_card, actual_adds_card)
         if section == "CARD_REMOVAL":
             items[s.Table.CARDS] = deck_change(items[s.Table.CARDS], removed, -1)
             run[0, s.PubRunCol.REMOVALS_USED] += 1
@@ -177,6 +202,7 @@ def shop_outcomes(before, after, chosen, vocab, catalog=None):
     count_only = any(effect == "count" for effect in effects)
     actual_source = shop_source(before, chosen)
     actual_table = int(actual_source[1][s.OptionCol.REF_TABLE]) if actual_source is not None else None
+    actual_adds_card = actual_table == s.Table.CARDS and not removal
     removed = _removed_card(before, after) if removal else None
     allowed = {}
     for index in range(before.n_actions):
@@ -186,7 +212,7 @@ def shop_outcomes(before, after, chosen, vocab, catalog=None):
         option_row, option = source
         table, ref = map(int, option[[s.OptionCol.REF_TABLE, s.OptionCol.REF_ROW]])
         if table == s.Table.CARDS:
-            if conditional or (count_only and actual_table != s.Table.CARDS):
+            if conditional or (count_only and not actual_adds_card):
                 continue
         elif table == s.Table.RELICS:
             relic = before.table(table)[ref]
