@@ -6,22 +6,33 @@ import review
 import room_replay
 
 
-def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, sessions_override=None, replay_dir=None, desktop=False):
+class AnalysisCancelled(BaseException):
+    """An explicit user request; never save an unfinished report as complete."""
+    # Like asyncio.CancelledError: broad per-frame error handlers must not swallow it.
+
+
+def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, sessions_override=None, replay_dir=None,
+            desktop=False, check_cancelled=lambda: None):
+    check_cancelled()
     run = review.read_json(run_path)
     replay = room_replay.RoomReplay(run, replay_dir, desktop) if room_replay.available(run, replay_dir) else None
+    if replay is not None:
+        replay.check_cancelled = check_cancelled
     try:
-        return _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override, replay)
+        return _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override, replay, check_cancelled)
     finally:
         if replay is not None:
             replay.close()
 
 
-def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override, replay):
+def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override, replay, check_cancelled=lambda: None):
+    check_cancelled()
     history = review.historic_floors(run, review.game_choice_titles(mod.parent.parent) if mod else None)
     sessions = (review.find_sessions(run, run_path, advisor / "frames")
                 if sessions_override is None else sessions_override)
     if not sessions or mod is None:
         report = review.build_report(run_path, advisor=advisor, mod=mod, progress=progress)
+        check_cancelled()
         emit(report)
         return report
 
@@ -42,6 +53,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
         files = {entry[1]: entry for entry in entries}
         floors = defaultdict(list)
         for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors, ledger=ledger, ledger_vocab=vocab):
+            check_cancelled()
             rows[row["id"]] = row
             floors[row["floor"]].append(files[row["serial"]])
             if len(rows) % 250 == 0:
@@ -60,6 +72,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
         return result
 
     emit(report())
+    check_cancelled()
     progress("已显示录制中的估值，正在启动模型…")
     backend = review.SpireNetBackend(mod, advisor / "models")
     scans = {key: review.scan_frames(key[1], entries, backend, logs, character, errors,
@@ -75,6 +88,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     focus_completed = set()
 
     while scans or alternatives:
+        check_cancelled()
         floor, source = priority()
         key = by_floor[floor][0] if by_floor.get(floor) else None
         scan = next((item for item in scans if item[0] == floor), None)
@@ -122,4 +136,5 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
             emit(report())
             last_update = now
 
+    check_cancelled()
     return report(complete=True)

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -84,6 +85,8 @@ internal sealed class ReviewWorker : IDisposable
     private readonly string _bridge;
     private readonly string _python;
     private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource? _analysisCancellation;
+    private Task<Report>? _activeAnalysis;
     private Report? _preview;
     private volatile string? _priorityPath;
     public volatile string Progress = "";
@@ -98,8 +101,37 @@ internal sealed class ReviewWorker : IDisposable
     public Task<RunIndex> GetRuns() => Task.Run(() => Run<RunIndex>("list", null));
     public Task<Report> Analyze(string path, bool refresh)
     {
+        if (_activeAnalysis is { IsCompleted: false })
+            throw new InvalidOperationException("上一局仍在分析。");
+        _analysisCancellation?.Dispose();
+        _analysisCancellation = new CancellationTokenSource();
+        var token = _analysisCancellation.Token;
         Interlocked.Exchange(ref _preview, null);
-        return Task.Run(() => Run<Report>("analyze", path, refresh));
+        return _activeAnalysis = Task.Run(() => Run<Report>("analyze", path, refresh, token));
+    }
+
+    public void CancelAnalysis() => _analysisCancellation?.Cancel();
+
+    public static async Task<Report?> ReadSaved(string run, int format, int revision)
+    {
+        try
+        {
+            await using var input = File.OpenRead(run);
+            var hash = Convert.ToHexString(await SHA256.HashDataAsync(input).ConfigureAwait(false)).ToLowerInvariant();
+            var path = Path.Combine(System.Environment.GetFolderPath(
+                System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "reports", hash + ".json");
+            var report = await ReadPreview(path, CancellationToken.None).ConfigureAwait(false);
+            if (report is null || format <= 0 || report.CacheFormat != format ||
+                (revision > 0 && report.ReplayRevision != revision) || string.IsNullOrEmpty(report.SavedAt) ||
+                report.Points is null || report.Decisions is null || report.CombatDrops is null ||
+                report.Model is null || report.Warnings is null ||
+                !report.Decisions.Any(row => row.Pwin.HasValue && !string.IsNullOrEmpty(row.Model) && row.Model != "Advisor 对局日志"))
+                return null;
+            report.FromCache = true;
+            return report;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     public Report? TakePreview() => Interlocked.Exchange(ref _preview, null);
@@ -113,7 +145,7 @@ internal sealed class ReviewWorker : IDisposable
         catch (UnauthorizedAccessException) { }
     }
 
-    private async Task<T> Run<T>(string command, string? run, bool refresh = false)
+    private async Task<T> Run<T>(string command, string? run, bool refresh = false, CancellationToken cancellation = default)
     {
         Progress = command == "list" ? "正在读取对局…" : "正在读取录制…";
         var scratch = Path.Combine(System.Environment.GetFolderPath(
@@ -122,6 +154,8 @@ internal sealed class ReviewWorker : IDisposable
         var output = Path.Combine(job.FullName, "report.json");
         var preview = Path.Combine(job.FullName, "preview.json");
         var priority = Path.Combine(job.FullName, "priority.txt");
+        var cancel = Path.Combine(job.FullName, "cancel");
+        var stopping = false;
         var displayedPreview = false;
         try
         {
@@ -148,6 +182,8 @@ internal sealed class ReviewWorker : IDisposable
                 start.ArgumentList.Add(preview);
                 start.ArgumentList.Add("--priority");
                 start.ArgumentList.Add(priority);
+                start.ArgumentList.Add("--cancel");
+                start.ArgumentList.Add(cancel);
                 if (refresh)
                     start.ArgumentList.Add("--refresh");
                 _priorityPath = priority;
@@ -174,6 +210,13 @@ internal sealed class ReviewWorker : IDisposable
                     {
                         await Task.WhenAny(exit, Task.Delay(180, deadline.Token)).ConfigureAwait(false);
                         deadline.Token.ThrowIfCancellationRequested();
+                        if (cancellation.IsCancellationRequested && !stopping)
+                        {
+                            // Let Python close the detached replay process before a new job starts.
+                            File.WriteAllText(cancel, "stop");
+                            stopping = true;
+                            deadline.CancelAfter(TimeSpan.FromSeconds(120));
+                        }
                         var timestamp = File.GetLastWriteTimeUtc(preview);
                         if (timestamp == lastPreview || !File.Exists(preview))
                             continue;
@@ -185,7 +228,8 @@ internal sealed class ReviewWorker : IDisposable
                         if (!displayedPreview)
                         {
                             displayedPreview = true;
-                            deadline.CancelAfter(TimeSpan.FromMinutes(15));
+                            if (!stopping)
+                                deadline.CancelAfter(TimeSpan.FromMinutes(15));
                         }
                     }
                 }
@@ -197,6 +241,7 @@ internal sealed class ReviewWorker : IDisposable
                 {
                     try { process.Kill(entireProcessTree: true); }
                     catch (InvalidOperationException) when (process.HasExited) { }
+                    await process.WaitForExitAsync().ConfigureAwait(false);
                 }
                 throw new InvalidOperationException(displayedPreview
                     ? $"复盘计算已停止或超时。最后进度：{Progress}"
@@ -208,6 +253,7 @@ internal sealed class ReviewWorker : IDisposable
                 var last = error.Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
                 throw new InvalidOperationException(last ?? "本地分析没有返回结果。");
             }
+            cancellation.ThrowIfCancellationRequested();
             await using var stream = File.OpenRead(output);
             return await JsonSerializer.DeserializeAsync<T>(stream, Options).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("复盘数据为空。");
@@ -264,6 +310,7 @@ internal sealed class ReviewView : IDisposable
     private readonly Button _refresh;
     private readonly Label _captureStatus;
     private readonly Label _mainStatus;
+    private readonly Label _backgroundStatus;
     private readonly Label _headline;
     private readonly Label _chartCaption;
     private readonly Label _pointCount;
@@ -286,7 +333,15 @@ internal sealed class ReviewView : IDisposable
     private readonly Font _font;
     private Task<RunIndex>? _listTask;
     private Task<Report>? _reportTask;
-    private bool _previewShown;
+    private RunChoice? _analysisRun;
+    private Report? _analysisPreview;
+    private RunChoice? _pendingAnalysis;
+    private bool _pendingRefresh;
+    private Task<Report?>? _readTask;
+    private RunChoice? _readRun;
+    private bool _readMayAnalyze;
+    private bool _analysisBlocked;
+    private readonly Dictionary<string, Report> _saved = new(StringComparer.OrdinalIgnoreCase);
     private string? _reviewedRun;
     private RunIndex _index = new();
     private Report? _report;
@@ -358,8 +413,8 @@ internal sealed class ReviewView : IDisposable
         _runs = ListWidget();
         _runs.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
         left.AddChild(_runs);
-        _runs.ItemSelected += id => { _selectedRun = (int)id; UpdateActions(); };
-        _runs.ItemActivated += id => { _selectedRun = (int)id; Analyze(); };
+        _runs.ItemSelected += id => { _selectedRun = (int)id; Browse(); };
+        _runs.ItemActivated += id => { _selectedRun = (int)id; Browse(); };
         _captureStatus = Label("尚未读取对局。", 16, Muted, wrap: true);
         left.AddChild(_captureStatus);
         var reviewActions = Row(left, 8);
@@ -378,6 +433,9 @@ internal sealed class ReviewView : IDisposable
         main.AddChild(_headline);
         _mainStatus = Label("", 16, Muted, wrap: true);
         main.AddChild(_mainStatus);
+        _backgroundStatus = Label("", 16, Muted, wrap: true);
+        main.AddChild(_backgroundStatus);
+        _backgroundStatus.Visible = false;
 
         var tabs = Row(main, 8);
         foreach (var (label, tab) in new (string, Tab)[]
@@ -505,8 +563,15 @@ internal sealed class ReviewView : IDisposable
         _previousF4 = f4;
         _previousEscape = escape;
         CompletePending();
-        if (_listTask is not null || _reportTask is not null)
+        if (_listTask is not null)
             _mainStatus.Text = _worker.Progress;
+        if (_analysisRun is { } active)
+        {
+            _backgroundStatus.Visible = true;
+            _backgroundStatus.Text = _pendingAnalysis is { } next
+                ? $"正在停止：{active.Date} {active.Title}；随后分析：{next.Date} {next.Title}"
+                : $"正在分析：{active.Date} {active.Title} · {_worker.Progress}";
+        }
     }
 
     private void Toggle()
@@ -528,21 +593,72 @@ internal sealed class ReviewView : IDisposable
         UpdateActions();
     }
 
+    private RunChoice? SelectedRun => _selectedRun >= 0 && _selectedRun < _index.Runs.Count
+        ? _index.Runs[_selectedRun] : null;
+
+    private void Browse()
+    {
+        if (SelectedRun is not { } run || _listTask is not null)
+            return;
+        if (_reviewedRun == run.Path && (_report is not null || _readTask is not null))
+            return;
+        _reviewedRun = run.Path;
+        _readTask = null;
+        _readRun = null;
+        _report = null;
+        _headline.Text = run.Title + "  ·  " + run.Result;
+        _mainStatus.Text = "正在读取这局…";
+        _mainStatus.TooltipText = "";
+        _notes.Text = "";
+        Switch(Tab.Curve);
+        if (_analysisRun?.Path == run.Path && _analysisPreview is { } preview)
+            Display(preview);
+        else if (_saved.TryGetValue(run.Path, out var saved))
+            Display(saved);
+        else
+        {
+            _readRun = run;
+            _readMayAnalyze = _reportTask is null && !_analysisBlocked;
+            _readTask = ReviewWorker.ReadSaved(run.Path, _index.CacheFormat, run.ReplayAvailable ? _index.ReplayRevision : 0);
+        }
+        UpdateActions();
+    }
+
     private void Analyze(bool refresh = false)
     {
-        if (_selectedRun < 0 || _selectedRun >= _index.Runs.Count ||
-            _listTask is not null || _reportTask is not null)
+        if (SelectedRun is not { } run || _listTask is not null || _pendingAnalysis is not null)
             return;
-        var run = _index.Runs[_selectedRun];
-        _previewShown = _report is not null && _reviewedRun == run.Path;
-        if (!_previewShown)
+        if (!refresh && _report is not null && _reviewedRun == run.Path)
         {
-            _report = null;
-            _mainStatus.TooltipText = "";
-            Switch(Tab.Curve);
+            Browse();
+            return;
         }
-        _reviewedRun = run.Path;
+        if (_analysisBlocked)
+            return;
+        if (_analysisRun?.Path == run.Path)
+            return;
+        if (_reviewedRun != run.Path)
+            Browse();
+        _readTask = null;
+        _readRun = null;
+        if (_reportTask is not null)
+        {
+            _pendingAnalysis = run;
+            _pendingRefresh = refresh;
+            _worker.CancelAnalysis();
+        }
+        else
+            StartAnalysis(run, refresh);
+        UpdateActions();
+    }
+
+    private void StartAnalysis(RunChoice run, bool refresh)
+    {
+        _analysisRun = run;
+        _analysisPreview = _saved.GetValueOrDefault(run.Path);
         _reportTask = _worker.Analyze(run.Path, refresh);
+        if (_reviewedRun == run.Path && _report is null)
+            _mainStatus.Text = "正在分析这局…";
         UpdateActions();
     }
 
@@ -550,8 +666,9 @@ internal sealed class ReviewView : IDisposable
     {
         if (_reportTask is not null && _worker.TakePreview() is { } preview)
         {
-            Display(preview, preserveSelection: _previewShown);
-            _previewShown = true;
+            _analysisPreview = preview;
+            if (_reviewedRun == _analysisRun?.Path)
+                Display(preview, preserveSelection: _report is not null);
         }
         if (_listTask is { IsCompleted: true } list)
         {
@@ -563,25 +680,86 @@ internal sealed class ReviewView : IDisposable
                 foreach (var run in _index.Runs)
                     _runs.AddItem(run.Date + "  " + run.Title + " · " + run.Result +
                         (run.Captured ? "  · 已录制" : ""));
-                _selectedRun = _index.Runs.Count > 0 ? 0 : -1;
+                _selectedRun = _index.Runs.FindIndex(run => run.Path == _reviewedRun);
+                if (_selectedRun < 0)
+                    _selectedRun = _index.Runs.Count > 0 ? 0 : -1;
                 if (_selectedRun >= 0)
                     _runs.Select(_selectedRun);
                 var recording = _index.Recording ? "静默录制已开启。" : "静默录制未开启。";
                 _captureStatus.Text = recording + "\n" + (_checkpoints?.Status ?? "房间存档录制启动失败。");
-                _mainStatus.Text = _selectedRun < 0 ? "没有找到已结束的对局。" : "";
+                if (_selectedRun < 0)
+                    _mainStatus.Text = "没有找到已结束的对局。";
+                else if (_report is not null)
+                    Display(_report, preserveSelection: true);
+                else
+                    _mainStatus.Text = "选择一局开始复盘。";
+            }
+            catch (Exception error) { ShowError(error); }
+            UpdateActions();
+        }
+        if (_readTask is { IsCompleted: true } read)
+        {
+            var run = _readRun!;
+            var mayAnalyze = _readMayAnalyze;
+            _readTask = null;
+            _readRun = null;
+            try
+            {
+                var saved = read.GetAwaiter().GetResult();
+                if (saved is not null)
+                    _saved[run.Path] = saved;
+                if (_reviewedRun == run.Path)
+                {
+                    // A newer live preview always wins over a slower disk read.
+                    if (_analysisRun?.Path == run.Path && _analysisPreview is { } live)
+                        Display(live, preserveSelection: _report is not null);
+                    else if (saved is not null)
+                        Display(saved);
+                    else if (_reportTask is null && mayAnalyze)
+                        StartAnalysis(run, false);
+                    else if (_report is null)
+                        _mainStatus.Text = _analysisRun?.Path == run.Path
+                            ? "正在分析这局…" : "这局还没有分析结果。";
+                }
             }
             catch (Exception error) { ShowError(error); }
             UpdateActions();
         }
         if (_reportTask is { IsCompleted: true } analysis)
         {
+            var finished = _analysisRun!;
+            var next = _pendingAnalysis;
+            var refresh = _pendingRefresh;
             _reportTask = null;
+            _analysisRun = null;
+            _pendingAnalysis = null;
+            _backgroundStatus.Visible = false;
+            var cleanExit = false;
             try
             {
                 var result = analysis.GetAwaiter().GetResult();
-                Display(result, preserveSelection: _previewShown);
+                _saved[finished.Path] = result;
+                if (_reviewedRun == finished.Path)
+                    Display(result, preserveSelection: _report is not null);
+                cleanExit = true;
             }
-            catch (Exception error) { ShowError(error); }
+            catch (OperationCanceledException)
+            {
+                cleanExit = true;
+                if (_reviewedRun == finished.Path)
+                    _mainStatus.Text = "分析已停止。";
+            }
+            catch (Exception error)
+            {
+                _analysisBlocked = next is not null;
+                _backgroundStatus.Visible = true;
+                _backgroundStatus.Text = $"{finished.Date} {finished.Title} 分析失败：{error.Message}" +
+                    (next is null ? "" : "；未开始另一局，请重开游戏后再试。");
+                GD.PushWarning("[SpireReview] " + error.Message);
+            }
+            _analysisPreview = null;
+            if (cleanExit && next is not null)
+                StartAnalysis(next, refresh);
             UpdateActions();
         }
     }
@@ -594,9 +772,17 @@ internal sealed class ReviewView : IDisposable
 
     private void UpdateActions()
     {
-        var waiting = _listTask is not null || _reportTask is not null;
-        _refresh.Disabled = waiting;
-        _analyze.Disabled = _reanalyze.Disabled = waiting || _selectedRun < 0;
+        var selected = SelectedRun;
+        var reading = _readTask is not null;
+        var waiting = _listTask is not null || selected is null || _pendingAnalysis is not null;
+        var active = _reportTask is not null && selected?.Path == _analysisRun?.Path;
+        var showing = _report is not null && selected?.Path == _reviewedRun;
+        _refresh.Disabled = _listTask is not null || _reportTask is not null;
+        _analyze.Text = active ? "分析中…" : reading ? "读取中…" : showing ? "打开这局" :
+            _reportTask is not null ? "改为分析这局" : "分析这局";
+        _analyze.Disabled = waiting || reading || active || (_analysisBlocked && !showing);
+        _reanalyze.Text = _reportTask is not null && !active ? "改为分析这局" : "重新分析";
+        _reanalyze.Disabled = waiting || reading || active || !showing || _analysisBlocked;
     }
 
     private void Display(Report report, bool preserveSelection = false)
@@ -788,7 +974,7 @@ internal sealed class ReviewView : IDisposable
 
     private void SelectPosition(Position pos, Drop? drop = null, bool userSelected = false, bool revealSelection = false)
     {
-        if (userSelected && _reportTask is not null)
+        if (userSelected && _reportTask is not null && _reviewedRun == _analysisRun?.Path && _pendingAnalysis is null)
             _worker.Prefer(pos.Floor, pos.ReviewSource.Length > 0 ? pos.ReviewSource : pos.Id);
         _positionId = pos.Id;
         _pointIndex = -1;
@@ -816,42 +1002,44 @@ internal sealed class ReviewView : IDisposable
             _chart.QueueRedraw();
             return;
         }
-        var details = new List<string>
-        {
-            $"第 {pos.Floor} 层" + (_tab == Tab.Combat && pos.Round > 0 ? $" · 第 {pos.Round} 回合" : "") +
-                (pos.Stage.Length > 0 ? " · " + pos.Stage : ""),
-            $"当前局面估计通关率  {Percent(pos.Pwin)}    当前血量  {Number(pos.Hp)} / {Number(pos.MaxHp)}",
-        };
-        if (drop is not null)
-        {
-            var after = _points.FirstOrDefault(row => row.Id == drop.After) ??
-                _report?.Decisions.FirstOrDefault(row => row.Id == drop.After);
-            var end = _tab == Tab.Combat ? "下一战斗局面" : after is not null
-                ? $"第 {after.Floor} 层 · {drop.AfterLabel}" : "下一局面";
-            details.Add($"左侧跌幅比较  {drop.Label} → {end}");
-            details.Add($"  {Percent(drop.Before)} → {Percent(drop.Value)}，下降 {drop.Loss * 100:0.0} 个百分点");
-        }
-        if (pos.Reloaded)
-            details.Add("读档重打后的开局");
-        if (_pointIndex > 0 && GapBetween(_points[_pointIndex - 1], pos) is { } gap)
-            details.Add(gap);
-        details.Add(pos.Chosen.Length > 0 ? "实选  " + pos.Chosen :
-            pos.Automatic ? "自动状态变化" : "实选未记录");
-        if (pos.Chosen.Length > 0)
-            details.Add("实选后第一个录到的局面  " + (pos.ActionAfterPwin.HasValue ?
-                Percent(pos.ActionAfterPwin) : "无可比估值") +
-                (pos.ActionAfterHp.HasValue ? "    血量  " + Hp(pos.ActionAfterHp, "") : ""));
-        if (pos.Context?.Hand is { Count: > 0 } hand && pos.Combat)
-            details.Add("手牌  " + string.Join("、", hand));
-        if (pos.Top.Count > 0)
-        {
-            details.Add("AI 推荐（按推荐权重排序）");
-            details.AddRange(pos.Top.Select((option, i) =>
-                $"{i + 1}. {option.Label}  ·  权重 {Percent(option.Prob)}" +
-                (option.Played ? "  ·  已实选" : option.Win.HasValue ? "  ·  分支胜率 " + Percent(option.Win) : "")));
-        }
-        _details.Text = string.Join("\n", details);
+        _details.Text = string.Join("\n", CombatDetails(pos));
         _chart.QueueRedraw();
+    }
+
+    private static IEnumerable<string> CombatDetails(Position pos)
+    {
+        static string Inventory(List<string>? items) => items is null ? "未记录"
+            : items.Count == 0 ? "无" : string.Join("、", items);
+
+        if (pos.Context?.Enemies is not { } enemies)
+            yield return "敌人状态未记录";
+        else if (enemies.Count == 0)
+            yield return "无敌人";
+        else foreach (var enemy in enemies)
+        {
+            var number = enemy.Number is { } index ? index <= 20 && index > 0
+                ? char.ConvertFromUtf32(0x2460 + index - 1) : $"（{index}）" : "";
+            yield return $"{enemy.Name}{number}  {enemy.Health}    格挡 {Number(enemy.Block)}" +
+                (enemy.Alive ? "" : "（已击败）");
+            yield return "Buff：" + Inventory(enemy.Buffs);
+            yield return "意图：" + Inventory(enemy.Intents);
+        }
+        yield return "";
+        yield return $"血量  {Number(pos.Hp)} / {Number(pos.MaxHp)}    格挡 {Number(pos.Context?.Block)}";
+        yield return $"能量  {Number(pos.Context?.Energy)}    Buff：{Inventory(pos.Context?.Buffs)}";
+        yield return "手牌  " + Inventory(pos.Context?.Hand);
+        yield return "药水  " + Inventory(pos.Context?.Potions);
+        yield return "";
+        yield return "实选 / AI 推荐";
+        foreach (var option in pos.Top)
+            yield return option.Label +
+                (option.Prob.HasValue ? $"  ·  权重 {Percent(option.Prob)}" : "") +
+                (option.Played ? "  ·  实选" : "");
+        if (!pos.Top.Any(option => option.Played))
+            yield return pos.Chosen.Length > 0 ? pos.Chosen + "  ·  实选"
+                : pos.Automatic ? "自动变化" : "实选未记录";
+        yield return "";
+        yield return $"胜率  {Percent(pos.Pwin)} → {Percent(pos.ActionAfterPwin)}";
     }
 
     private static string Delta(double change) => $"{change * 100:+0.0;-0.0;0.0} 个百分点";
@@ -1140,12 +1328,15 @@ internal sealed class ReviewView : IDisposable
 
 internal sealed class RunIndex
 {
+    [JsonPropertyName("cache_format")] public int CacheFormat { get; set; }
+    [JsonPropertyName("replay_revision")] public int ReplayRevision { get; set; }
     public bool Recording { get; set; }
     public List<RunChoice> Runs { get; set; } = new();
 }
 
 internal sealed class RunChoice
 {
+    [JsonPropertyName("replay_available")] public bool ReplayAvailable { get; set; }
     public string Path { get; set; } = "";
     public string Title { get; set; } = "";
     public string Date { get; set; } = "";
@@ -1153,16 +1344,15 @@ internal sealed class RunChoice
     public bool Captured { get; set; }
 }
 
-internal sealed record RewardLine(int Floor, string Label);
-
 internal sealed class Report
 {
+    [JsonPropertyName("cache_format")] public int CacheFormat { get; set; }
+    [JsonPropertyName("room_replay_revision")] public int ReplayRevision { get; set; }
     public string Title { get; set; } = "";
     public string Result { get; set; } = "";
     public string Date { get; set; } = "";
     public string Version { get; set; } = "";
     [JsonPropertyName("saved_at")] public string SavedAt { get; set; } = "";
-    public List<RewardLine> Rewards { get; set; } = new();
     [JsonPropertyName("from_cache")] public bool FromCache { get; set; }
     public List<string> Model { get; set; } = new();
     public List<Position> Points { get; set; } = new();
@@ -1174,6 +1364,7 @@ internal sealed class Report
 internal sealed class Position
 {
     public string Id { get; set; } = "";
+    public string Encounter { get; set; } = "";
     public string Stage { get; set; } = "";
     [JsonPropertyName("review_label")] public string ReviewLabel { get; set; } = "";
     [JsonPropertyName("review_source")] public string ReviewSource { get; set; } = "";
@@ -1209,7 +1400,23 @@ internal sealed class Position
 
 internal sealed class HandContext
 {
+    public int? Block { get; set; }
+    public int? Energy { get; set; }
+    public List<string>? Buffs { get; set; }
+    public List<EnemyState>? Enemies { get; set; }
     public List<string>? Hand { get; set; }
+    public List<string>? Potions { get; set; }
+}
+
+internal sealed class EnemyState
+{
+    public string Name { get; set; } = "";
+    public int? Number { get; set; }
+    public string Health { get; set; } = "未记录";
+    public int? Block { get; set; }
+    public bool Alive { get; set; }
+    public List<string>? Buffs { get; set; }
+    public List<string>? Intents { get; set; }
 }
 
 internal sealed class Battle

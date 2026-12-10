@@ -1,0 +1,84 @@
+"""A reload replaces only the branch proven superseded by recorded state."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
+import review
+
+
+def row(session, serial, state, *, kind="EVENT", floor=4, step=None, chosen="choose", combat=False, round=0):
+    return dict(id=f"{session}:{serial}", session=session, step=step or serial,
+                act=1, floor=floor, won=1, combat=combat, round=round, kind=kind,
+                chosen=chosen, state_fingerprint=state, hp=50, model="model", pwin=.8,
+                choice_results=[], choice_source="", gold=100)
+
+
+class ReloadTests(unittest.TestCase):
+    def test_event_reload_discards_old_choice_and_map_but_preserves_previous_floor(self):
+        rows = [row("a", 1, "earlier", floor=3), row("a", 2, "start"),
+                row("a", 3, "sword"), row("a", 4, "map", kind="MAP", chosen=""),
+                row("b", 5, "start", step=1), row("b", 6, "dive", step=2)]
+        result, _ = review.review_path(rows)
+        self.assertEqual([r["id"] for r in result], ["a:1", "b:5", "b:6"])
+        self.assertTrue(result[1]["room_reloaded"])
+        self.assertNotEqual(result[0]["continuity"], result[1]["continuity"])
+
+    def test_resume_after_purchase_preserves_purchase(self):
+        rows = [row("a", 1, "shop", kind="SHOP"), row("a", 2, "after-buy", kind="SHOP"),
+                row("b", 3, "after-buy", kind="SHOP", step=1)]
+        result, _ = review.review_path(rows)
+        self.assertEqual([r["id"] for r in result], ["a:1", "a:2", "b:3"])
+        self.assertEqual(result[1]["chosen"], "")
+
+    def test_preserved_purchase_still_has_its_result_in_timeline(self):
+        from review_nodes import timeline
+
+        purchase = row("a", 1, "shop", kind="SHOP", chosen="purchase A")
+        purchase.update(shop_purchase=True, decision_verb="CHOOSE_OPTION")
+        result = row("a", 2, "after-buy", kind="SHOP", chosen="purchase B")
+        result.update(gold=90, shop_purchase=True, decision_verb="CHOOSE_OPTION")
+        resumed = row("b", 3, "after-buy", kind="SHOP", step=1, chosen="leave")
+        resumed.update(gold=90, decision_verb="PROCEED")
+        path, _ = review.review_path([purchase, result, resumed])
+        points, _ = timeline(path, [])
+        choices = [p for p in points if p.get("review_kind") == "choice"]
+        self.assertEqual([p["review_label"] for p in choices], ["purchase A"])
+        self.assertEqual((choices[0]["gold_before"], choices[0]["gold_after"]), (100, 90))
+
+    def test_map_preview_same_session_is_not_reload(self):
+        rows = [row("a", 1, "shop", kind="SHOP"), row("a", 2, "map", kind="MAP"),
+                row("a", 3, "shop", kind="SHOP")]
+        self.assertEqual(len(review.review_path(rows)[0]), 3)
+
+    def test_different_state_same_floor_is_not_proof(self):
+        for state in (None, "different"):
+            rows = [row("a", 1, "start"), row("b", 2, state, step=1)]
+            self.assertEqual(len(review.review_path(rows)[0]), 2)
+
+    def test_same_fingerprint_at_other_floor_is_not_merged(self):
+        rows = [row("a", 1, "same", floor=4), row("b", 2, "same", floor=5, step=1)]
+        self.assertEqual(len(review.review_path(rows)[0]), 2)
+
+    def test_repeated_reload_keeps_only_final_branch(self):
+        rows = [row("a", 1, "start"), row("a", 2, "result-a"),
+                row("b", 3, "start", step=1), row("b", 4, "result-b", step=2),
+                row("c", 5, "start", step=1), row("c", 6, "result-c", step=2)]
+        self.assertEqual([r["id"] for r in review.review_path(rows)[0]], ["c:5", "c:6"])
+
+    def test_campfire_restart_uses_state_not_choice_text(self):
+        rows = [row("a", 1, "rest", kind="REST", chosen="arbitrary A"),
+                row("a", 2, "rest-result", kind="REST"),
+                row("b", 3, "rest", kind="REST", chosen="arbitrary B", step=1)]
+        self.assertEqual([r["id"] for r in review.review_path(rows)[0]], ["b:3"])
+
+    def test_combat_restart_still_works(self):
+        rows = [row("a", 1, None, combat=True, round=1), row("a", 2, None, combat=True, round=2),
+                row("b", 3, None, combat=True, round=1, step=1)]
+        result, restarted = review.review_path(rows)
+        self.assertEqual([r["id"] for r in result], ["b:3"])
+        self.assertEqual(restarted, [4])
+
+
+if __name__ == "__main__":
+    unittest.main()

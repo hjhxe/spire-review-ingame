@@ -5,6 +5,7 @@ import argparse
 import copy
 import datetime as dt
 import itertools
+import hashlib
 import json
 import math
 import os
@@ -463,7 +464,7 @@ def action_label(frame, idx, schema, vocab, names=None):
 @lru_cache(maxsize=2)
 def game_choice_titles(game):
     paths = {f"localization/zhs/{category}s.json": category
-             for category in ("card", "relic", "potion", "monster", "encounter", "event", "enchantment")}
+             for category in ("card", "relic", "potion", "monster", "encounter", "event", "enchantment", "power", "intent")}
     titles = {}
     try:
         with (game / "SlayTheSpire2.pck").open("rb") as stream:
@@ -482,8 +483,9 @@ def game_choice_titles(game):
             for category, offset, size in entries:
                 stream.seek(offset)
                 data = json.loads(stream.read(size))
-                titles[category] = {key.removesuffix(".title"): value for key, value in data.items()
-                                    if key.endswith(".title")}
+                suffix = ".name" if category == "monster" else ".title"
+                titles[category] = {key.removesuffix(suffix): value for key, value in data.items()
+                                    if key.endswith(suffix)}
     except (OSError, ValueError, struct.error):
         pass
     return titles
@@ -492,7 +494,9 @@ def game_choice_titles(game):
 @lru_cache(maxsize=2)
 def official_label_pattern(game):
     data = {}
-    for category in game_choice_titles(game).values():
+    for kind, category in game_choice_titles(game).items():
+        if kind in ("power", "intent"):
+            continue
         for asset, title in category.items():
             if "." not in asset:
                 data[asset_name(asset).casefold()] = re.sub(r"\[/?[^\]]+\]", "", title)
@@ -566,13 +570,14 @@ def branch_label(frame, index, schema, vocab, names):
 
 def branch_waits(before, picked, following, backend):
     from branch_frames import same_room
-    from shop_branches import removal_purchase
 
     s = backend.schema
     if not same_room(before, following) or not 1 <= following.step_id - before.step_id <= 12:
         return False
     if before.kind == s.Kind.SHOP and following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM):
-        return removal_purchase(before, picked, backend.vocab())
+        # Purchases can open follow-up menus (enchanting, upgrading, removing,
+        # etc.). The purchase is only settled after those menus have finished.
+        return True
     if before.kind == s.Kind.EVENT and following.kind == s.Kind.REWARD:
         return backend.vocab().name("event", before.gvals[s.G.EVENT_ID]) == "THE_LEGENDS_WERE_TRUE"
     if before.kind in (s.Kind.EVENT, s.Kind.REST) and following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM):
@@ -655,15 +660,16 @@ def recorded_decisions(folder, entries, backend, logs, errors=None, ledger=None,
 
 
 def reward_return_visits(trace, schema):
-    """Find card menus closed back to the identical reward list."""
+    """Find menu/map visits that return to the byte-identical reward list."""
     visits = set()
     for (_, before, _), (serial, frame, action), (_, after, _) in zip(trace, trace[1:], trace[2:]):
-        if (frame.kind != schema.Kind.CARD_REWARD or before.kind != schema.Kind.REWARD
-                or after.kind != schema.Kind.REWARD or not 0 <= action < frame.n_actions):
+        if before.kind != schema.Kind.REWARD or after.kind != schema.Kind.REWARD:
             continue
-        verb = frame.table(schema.Table.ACTIONS)[action, schema.ActionCol.VERB]
-        if (verb in (schema.Verb.SKIP, schema.Verb.CHOOSE_OPTION) and
-                before.vocab_hash == after.vocab_hash and
+        verb = (frame.table(schema.Table.ACTIONS)[action, schema.ActionCol.VERB]
+                if 0 <= action < frame.n_actions else None)
+        returned = ((frame.kind == schema.Kind.CARD_REWARD and verb in (schema.Verb.SKIP, schema.Verb.CHOOSE_OPTION))
+                    or (frame.kind == schema.Kind.MAP and action < 0))
+        if (returned and before.vocab_hash == after.vocab_hash and
                 before.payload[schema.GLOBAL_OFFSET:] == after.payload[schema.GLOBAL_OFFSET:]):
             visits.add(serial)
     return visits
@@ -732,6 +738,78 @@ def menu_openers(records):
         result[serial] = opener
         earlier.append(record)
     return result
+
+
+def combat_context(frame, schema, vocab, names, seat):
+    """Visible combat state from this exact pre-action frame, never a replay forecast."""
+    creatures = frame.table(schema.Table.CREATURES)
+    powers = frame.table(schema.Table.POWERS)
+    intents = frame.table(schema.Table.INTENTS)
+    viewer = int(seat[schema.SeatCol.SEAT]) if seat is not None else None
+
+    def enum_name(category, value):
+        if vocab is None or int(value) < 2:
+            return ""
+        try:
+            return vocab.name(category, int(value))
+        except (KeyError, IndexError):
+            return ""
+
+    def buffs(owner):
+        if viewer is None:
+            return None
+        result = []
+        for power in powers:
+            if int(power[schema.PowerCol.OWNER_ROW]) != owner or not int(power[schema.PowerCol.VISIBLE_MASK]) & (1 << viewer):
+                continue
+            name = vocab_label(vocab, "power", power[schema.PowerCol.POWER_ID], names) or "未识别的状态"
+            stack = enum_name("enum:PowerStackType", power[schema.PowerCol.STACK_TYPE])
+            result.append(name if stack == "None" else f"{name} {int(power[schema.PowerCol.AMOUNT])}")
+        return result
+
+    def intentions(owner):
+        result = []
+        for intent in intents:
+            if int(intent[schema.IntentCol.OWNER_ROW]) != owner:
+                continue
+            kind = enum_name("enum:IntentType", intent[schema.IntentCol.INTENT_TYPE])
+            key = re.sub(r"(?<!^)(?=[A-Z])", "_", kind).upper()
+            label = {"Attack": "攻击", "Debuff": "施加负面状态", "DebuffStrong": "施加强力负面状态",
+                     "StatusCard": "添加状态牌", "Hidden": "隐藏", "Unknown": "未知"}.get(kind)
+            label = label or names.get("intent", {}).get(key) or "未识别的意图"
+            if kind not in ("Hidden", "Unknown"):
+                hits = int(intent[schema.IntentCol.HITS])
+                damage = int(intent[int(schema.IntentCol.DMG_SEAT0) + viewer]) if viewer is not None and 0 <= viewer < 4 else -1
+                if hits > 0 and damage >= 0:
+                    label += f" {damage}" + (f"×{hits}" if hits > 1 else "")
+                elif kind in ("Attack", "DeathBlow"):
+                    label += "（数值未记录）"
+                if kind == "StatusCard" and int(intent[schema.IntentCol.CARD_COUNT]) > 0:
+                    label += f" {int(intent[schema.IntentCol.CARD_COUNT])} 张"
+            result.append(label)
+        return result
+
+    enemies = []
+    for owner, creature in enumerate(creatures):
+        if creature[schema.CreatureCol.KIND] != schema.CreatureKind.ENEMY:
+            continue
+        alive = bool(creature[schema.CreatureCol.ALIVE])
+        display = enum_name("enum:HpDisplay", creature[schema.CreatureCol.HP_DISPLAY])
+        hp, maximum = int(creature[schema.CreatureCol.HP]), int(creature[schema.CreatureCol.MAX_HP])
+        health = {"Normal": f"{hp} / {maximum}", "InfiniteWithNumbers": f"{hp} / ∞",
+                  "InfiniteWithoutNumbers": "∞"}.get(display, "未记录")
+        enemies.append(dict(name=vocab_label(vocab, "monster", creature[schema.CreatureCol.MODEL_ID], names) or "未识别的敌人",
+                            health=health, block=int(creature[schema.CreatureCol.BLOCK]), alive=alive,
+                            buffs=buffs(owner), intents=intentions(owner) if alive else []))
+    counts = defaultdict(int)
+    for enemy in enemies:
+        name = enemy["name"]
+        if sum(item["name"] == name for item in enemies) > 1:
+            counts[name] += 1
+            enemy["number"] = counts[name]
+    player = int(seat[schema.SeatCol.CREATURE_ROW]) if seat is not None else -1
+    return dict(enemies=enemies, buffs=buffs(player) if 0 <= player < len(creatures) else None,
+                block=int(seat[schema.SeatCol.BLOCK]) if seat is not None else None)
 
 
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
@@ -814,6 +892,13 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 hand = frame.table(schema.Table.CARDS)
                 context["energy"] = int(seat[schema.SeatCol.ENERGY])
                 context["hand_count"] = int(seat[schema.SeatCol.HAND_COUNT])
+                context["potions"] = [
+                    vocab_label(vocab, "potion", potion[schema.PotionCol.POTION_ID], names)
+                    or "未识别的药水"
+                    for potion in frame.table(schema.Table.POTIONS)
+                    if potion[schema.PotionCol.ZONE] == schema.ItemZone.OWNED
+                    and potion[schema.PotionCol.SEAT] == seat[schema.SeatCol.SEAT]
+                ]
                 try:
                     hand_zone = int(schema.Zone.HAND)
                     context["hand"] = [
@@ -821,10 +906,25 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                          f"卡牌 #{int(card[schema.CardCol.CARD_ID])}") +
                         ("+" if card[schema.CardCol.UPGRADE_LEVEL] else "")
                         for card in hand if int(card[schema.CardCol.ZONE]) == hand_zone
+                        and card[schema.CardCol.SEAT] == seat[schema.SeatCol.SEAT]
                     ]
                 except AttributeError:
                     pass
             mark = {}
+            if not game[schema.G.IN_COMBAT]:
+                # Exclude transport/session headers, retain every observed game
+                # field, table and trailer. Only identical states prove a rollback.
+                mark["state_fingerprint"] = hashlib.sha256(
+                    str(frame.vocab_hash).encode("ascii") + b":" + payload[schema.GLOBAL_OFFSET:]
+                ).hexdigest()
+            if game[schema.G.IN_COMBAT]:
+                context.update(combat_context(frame, schema, vocab, names, seat))
+                mark["encounter"] = "、".join(dict.fromkeys(
+                    vocab_label(vocab, "monster", creature[schema.CreatureCol.MODEL_ID], names)
+                    or "未识别的敌人"
+                    for creature in frame.table(schema.Table.CREATURES)
+                    if creature[schema.CreatureCol.KIND] == schema.CreatureKind.ENEMY
+                ))
             if serial in previews:
                 mark["reward_preview"] = True
             if kind == "EVENT" and game[schema.G.EVENT_FLAGS] & schema.EventFlag.ANCIENT:
@@ -921,7 +1021,7 @@ def process_frames(sessions, backend, advisor, expected, progress, ledger=None, 
 
 
 def review_path(rows):
-    """Keep the last attempt when a new recording starts the same fight over."""
+    """Discard superseded actions only when a new session proves a rollback."""
     retained = []
     restarted = []
     for session, group in itertools.groupby(rows, key=lambda row: row["session"]):
@@ -930,8 +1030,36 @@ def review_path(rows):
         continuity = session
         if retained:
             previous = retained[-1]
+            fingerprint = first.get("state_fingerprint")
+            if not first["combat"] and first["step"] == 1 and fingerprint:
+                # A room can resume part way through a menu chain. Match the
+                # latest identical state, not merely the floor or translated name,
+                # so earlier purchases/choices that survived remain in the path.
+                match = next((i for i in range(len(retained) - 1, -1, -1)
+                              if not retained[i]["combat"]
+                              and (retained[i]["act"], retained[i]["floor"], retained[i]["won"])
+                              == (first["act"], first["floor"], first["won"])
+                              and retained[i].get("state_fingerprint") == fingerprint), None)
+                if match is not None:
+                    replaced = retained[match:]
+                    if any(row.get("chosen") for row in replaced):
+                        first["room_reloaded"] = True
+                    # A resume can start AFTER an earlier purchase/menu action.
+                    # Keep that exact result frame as the previous action's
+                    # endpoint, but suppress its now-superseded outgoing action.
+                    boundary = None
+                    if (match and retained[match - 1]["session"] == retained[match]["session"]
+                            and retained[match - 1]["floor"] == first["floor"]):
+                        boundary = dict(retained[match], chosen="", top=[], decision_verb="",
+                                        route_options=[], path_boundary=True)
+                        boundary.pop("action_after_hp", None)
+                        boundary.pop("action_after_pwin", None)
+                    del retained[match:]
+                    if boundary is not None:
+                        retained.append(boundary)
+            previous = retained[-1] if retained else None
             fight = (first["act"], first["floor"], first["won"])
-            if (previous["combat"] and first["combat"] and first["round"] == 1 and
+            if (previous and previous["combat"] and first["combat"] and first["round"] == 1 and
                     fight == (previous["act"], previous["floor"], previous["won"])):
                 continuity = previous["continuity"]
                 while retained:
@@ -1011,6 +1139,11 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
     if rows and rows[0]["floor"] > 1:
         warnings.append(f"最早可用的录制在第 {rows[0]['floor']} 层。")
     rows, restarted = review_path(rows)
+    encounters = {item["floor"]: item.get("encounters", []) for item in history}
+    for row in rows:
+        names = encounters.get(row["floor"], [])
+        if row["combat"] and len(names) == 1:
+            row["encounter"] = names[0]
     points, battles = review_timeline(rows, history)
     for row in (*points, *rows):
         for internal in ("deck_state", "relic_state", "potion_state", "used_potion"):
@@ -1018,6 +1151,10 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
     if restarted:
         floors = "、".join(map(str, dict.fromkeys(restarted)))
         warnings.insert(0, f"第 {floors} 层战斗读档重打，已按最后一次计入。")
+    revisited = list(dict.fromkeys(row["floor"] for row in rows if row.get("room_reloaded")))
+    if revisited:
+        floors = "、".join(map(str, revisited))
+        warnings.insert(0, f"第 {floors} 层房间重新进入，已按最后一次选择计入。")
     when = run.get("start_time")
     stamp = dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if isinstance(when, (int, float)) else run_path.stem
     return dict(

@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 16
+REVISION = 17
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -234,6 +234,7 @@ class RoomReplay:
         else:
             self.client = ReplayProcess(engine or ENGINE)
         self.ledger = None
+        self.check_cancelled = lambda: None
         self.floors = {}
         self.checkpoints = defaultdict(list)
         if self.directory is not None:
@@ -246,7 +247,9 @@ class RoomReplay:
         self.client.close()
 
     def _native(self, backend, file, actions, fork=-1, seed=0):
+        self.check_cancelled()
         payload = self.client.request(file, actions, int(backend.engine.model.reset_flags), fork, seed)
+        self.check_cancelled()
         if payload is None:
             return None
         from reward_actions import certified_frame
@@ -392,9 +395,9 @@ class RoomReplay:
                 if outcomes and len(scores) == SAMPLES:
                     item["outcomes"] = outcomes
                 choices.append(item)
-            status = ("房间重放已核对实选" if all(item["win"] is not None for item in choices)
-                      else "部分备选未完成房间重放")
-            observed["replay_status"] = status
+            missing = sum(1 for item in choices if item["win"] is None)
+            observed["alternatives_blocked"] = missing > 0
+            observed["replay_status"] = "" if missing == 0 else f"有 {missing} 个备选没跑完房间重放"
             return sorted(choices, key=lambda item: (item["win"] is not None, item["win"] or 0), reverse=True)
         finally:
             backend.engine.games.pop(key, None)

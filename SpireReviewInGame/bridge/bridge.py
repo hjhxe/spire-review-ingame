@@ -25,13 +25,23 @@ def run_list():
                 "title": f"{review.CHARACTERS.get(role, role or '未知角色')}  A{record.get('ascension', '—')}",
                 "result": "弃局" if record.get("was_abandoned") else "通关" if record.get("win") else "未通关",
                 "captured": captured,
+                "replay_available": room_replay.available(record),
             })
         except (OSError, ValueError, TypeError):
             continue
-    return {"runs": runs, "recording": review.review_ready(review.search_game())}
+    return {"runs": runs, "recording": review.review_ready(review.search_game()),
+            "cache_format": saved_reports.FORMAT, "replay_revision": room_replay.REVISION}
 
 
 def analyze_run(args, progress):
+    from progressive import AnalysisCancelled
+
+    def check_cancelled():
+        marker = getattr(args, "cancel", None)
+        if marker is not None and marker.exists():
+            raise AnalysisCancelled()
+
+    check_cancelled()
     destination = saved_reports.path_for(args.run)
     previous = saved_reports.load(destination)
     needs_replay = previous is not None and args.progressive and previous.get("room_replay_revision") != room_replay.REVISION \
@@ -74,10 +84,12 @@ def analyze_run(args, progress):
             emit(previous)
         # Keep the saved result visible throughout an explicit refresh.
         data = analyze(args.run, review.search_game(), emit if previous is None else lambda _: None,
-                       priority, progress, desktop=getattr(args, "desktop_replay", False))
+                       priority, progress, desktop=getattr(args, "desktop_replay", False),
+                       check_cancelled=check_cancelled)
     else:
         data = review.build_report(args.run, mod=review.search_game(), progress=progress)
 
+    check_cancelled()
     if not saved_reports.has_model_estimates(data):
         if previous is not None:
             raise RuntimeError("本次未取得新的模型估值，已保留原分析。")
@@ -103,13 +115,20 @@ def main():
     parser.add_argument("--priority", type=Path)
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--desktop-replay", action="store_true")
+    parser.add_argument("--cancel", type=Path)
     args = parser.parse_args()
     if args.task == "analyze":
         if not args.run:
             parser.error("analyze requires --run")
         if args.progressive and (args.preview is None or args.priority is None):
             parser.error("progressive analysis requires --preview and --priority")
-        data = analyze_run(args, lambda message: print(message, flush=True))
+        from progressive import AnalysisCancelled
+        try:
+            data = analyze_run(args, lambda message: print(message, flush=True))
+        except AnalysisCancelled:
+            # analyze() has already closed the replay worker before returning here.
+            data = {"cancelled": True}
+            print("已停止分析。", flush=True)
     else:
         data = run_list()
     review.write_json(args.output, data, compact=True)

@@ -202,6 +202,10 @@ def timeline(rows, history):
                 last_shop = i
             if row["kind"] == "MAP":
                 if last_shop is not None:
+                    # Opening the map from the shop and returning leaves the visit
+                    # open; only an actual travel decision ends it.
+                    if row.get("decision_verb") != "TRAVEL" and not row.get("chosen"):
+                        continue
                     before = floor[last_shop]
                     leave = _point(before, row, "离开商店", "shop")
                     leave.update(shop_purchases=purchases, gold_before=before.get("gold"), gold_after=row.get("gold"))

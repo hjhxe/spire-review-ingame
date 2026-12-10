@@ -2,7 +2,7 @@
 
 **按自己的思路打完一局，再用 AI 复盘。** 尖塔复盘是《杀戮尖塔 2》的游戏内 Mod，让你保留自己探索、判断和做决定的乐趣，同时在打完后学习 AI 怎么处理同样的局面。
 
-**当前版本 `v0.10.8`** · Windows x64 · 游戏 `v0.114.0` · SpireAdvisor `1.7.4`
+**当前版本 `v0.10.9`** · Windows x64 · 游戏 `v0.114.0` · SpireAdvisor `1.7.4`
 
 ## 为什么做这个 Mod
 
@@ -16,7 +16,8 @@
 - **查看每次选择和战斗的胜率变化。** 逐个查看选牌、火堆、事件等选择，以及每场战斗前后的预计通关率。
 - **查看局外恶手排行。** 按胜率降幅排序，找出掉胜率最多的几次选牌、选路、先古遗物或事件选择。
 - **比较备选选项。** 看换一张牌、走另一条路、选另一个先古遗物或事件选项，预计通关率比实选高或低多少。
-- **查看战斗内恶手（正在完善中）。** 回看哪一手出牌可能有更好的打法。逐手曲线用竖线分隔各场战斗。
+- **逐手回看战斗。** 查看每一手操作前的敌人血量、格挡、Buff 和意图，以及自己的血量、格挡、Buff、能量、手牌和药水。实选和 AI 推荐放在一起，胜率变化用箭头表示，曲线用竖线分隔各场战斗。
+- **边分析，边查看其他对局。** 分析过程中可以点击另一局查看已保存的结果；需要改算另一局时，点击「改为分析这局」。
 
 ## 安装与更新
 
@@ -27,7 +28,7 @@
 把下面整段复制给能操作你电脑的 AI 助手：
 
 ```text
-请在我的 Windows 电脑上安装「尖塔复盘 v0.10.8」。先确认《杀戮尖塔 2》版本为 v0.114.0，再依次完成以下操作。已经装好且版本符合的组件直接沿用。
+请在我的 Windows 电脑上安装「尖塔复盘 v0.10.9」。先确认《杀戮尖塔 2》版本为 v0.114.0，再依次完成以下操作。已经装好且版本符合的组件直接沿用。
 
 1. 安装 SpireAdvisor 1.7.4。下载安装包并解压，把 SpireAdvisor 文件夹放进游戏的 mods 目录。启动游戏，在设置中启用 Mod 和 SpireAdvisor。
    https://github.com/YuuLuo/spire-advisor/releases/tag/v1.7.4
@@ -37,8 +38,8 @@
 
 3. 准备 Python 3.11 或更新版本，在同一个 Python 环境里安装 numpy 和 torch，并确认两者都能导入。
 
-4. 完全退出游戏，下载并解压 SpireReview-InGame-v0.10.8.zip，运行 Install-InGame-Review.cmd。
-   https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.8
+4. 完全退出游戏，下载并解压 SpireReview-InGame-v0.10.9.zip，运行 Install-InGame-Review.cmd。
+   https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.9
 
 请直接完成下载和安装，最后从 Steam 启动游戏，在主菜单按 F4，确认能打开尖塔复盘。如果某一步需要我亲自操作，只告诉我当前要点哪里，等我完成后继续。
 ```
@@ -48,7 +49,7 @@
 1. **安装 SpireAdvisor。** 下载 `SpireAdvisor-v1.7.4-STS2-v0.114.0.zip`，解压后把 `SpireAdvisor` 文件夹放进游戏的 `mods` 目录。启动游戏，在设置中启用 Mod 和 SpireAdvisor。[下载 SpireAdvisor 1.7.4](https://github.com/YuuLuo/spire-advisor/releases/tag/v1.7.4)
 2. **放入 SpireNet 模型。** 下载常玩角色的模型或六角色整包，把 `.pt` 文件放进 `%LOCALAPPDATA%\SpireAdvisor\models\`。也可以在 SpireAdvisor 界面点击「打开模型目录」。后台模拟使用的 SpireHost 已包含在尖塔复盘安装包中。[下载 SpireNet v2.2 模型](https://github.com/YuuLuo/spirenet/releases/tag/v2.2)
 3. **准备 Python。** 使用 Python 3.11 或更新版本，并在同一个 Python 环境里安装 `numpy` 和 `torch`。如果电脑上有多个 Python 环境，可以用环境变量 `SPIRE_REVIEW_PYTHON` 指定要用的 `python.exe`。
-4. **安装尖塔复盘。** 完全退出游戏，下载并解压 `SpireReview-InGame-v0.10.8.zip`，双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用环境变量 `SPIRE_REVIEW_GAME` 指定游戏目录。[下载尖塔复盘 v0.10.8](https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.8)
+4. **安装尖塔复盘。** 完全退出游戏，下载并解压 `SpireReview-InGame-v0.10.9.zip`，双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用环境变量 `SPIRE_REVIEW_GAME` 指定游戏目录。[下载尖塔复盘 v0.10.9](https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.9)
 
 ### 一键更新（Windows）
 
@@ -62,7 +63,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/h
 
 ### 打开复盘
 
-从 Steam 启动游戏。打完一局后，在主菜单按 **F4** 或点击「尖塔复盘」，选中对局，再点「打开这局」。再次打开同一局时会直接读取已保存的结果，需要更新结果时点击「重新分析」。
+从 Steam 启动游戏。打完一局后，在主菜单按 **F4** 或点击「尖塔复盘」，单击左侧的一局即可打开。已有结果会直接显示；没有结果且后台空闲时，会开始分析。需要重算当前查看的对局时，点击「重新分析」。
+
+分析时可以继续点击其他对局。已有结果的对局可以直接查看；没有结果的对局会显示提示，同时保留原任务的分析进度。点击「改为分析这局」后，程序会先停止原任务，再开始所选对局。切回正在分析的对局，可以看到最新结果。同一时间只分析一局，各局结果分别显示。
 
 ## 本地数据
 
