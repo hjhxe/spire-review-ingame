@@ -149,23 +149,6 @@ def _finish_fight(before, after, complete, encounter, potions_used):
     return point
 
 
-def _action_destination(floor, i, scored):
-    start = floor[i]
-    if start["id"] in scored:
-        return scored[start["id"]]
-    if i + 1 >= len(floor) or floor[i + 1]["session"] != start["session"]:
-        return None
-    allowed = {"CARDSELECT", "CONFIRM"}
-    if start["kind"] == "EVENT":
-        allowed |= {"REWARD", "CARDREWARD", "BUNDLE"}
-    j = i + 1
-    while j < len(floor) and floor[j]["session"] == start["session"] and floor[j]["kind"] in allowed:
-        j += 1
-    if j < len(floor) and floor[j]["session"] == start["session"]:
-        return j
-    return None
-
-
 def _route_point(row):
     options = row["route_options"]
     picked = next(option for option in options if option["played"])
@@ -180,8 +163,7 @@ def timeline(rows, history):
     for number, group in groupby(rows, key=lambda row: row["floor"]):
         floor = list(group)
         record = records.get(number, {})
-        scored = {row["choice_source"]: i for i, row in enumerate(floor)
-                  if row.get("choice_source") and row.get("choice_results")}
+        positions = {row["id"]: i for i, row in enumerate(floor)}
         anchors = {}
         summaries = []
         routes = []
@@ -238,7 +220,7 @@ def timeline(rows, history):
                 continue
 
             chosen = row.get("chosen", "")
-            if not chosen or row.get("reward_preview"):
+            if not chosen or row.get("choice_status") != "completed":
                 continue
             kind = row["kind"]
             verb = row.get("decision_verb", "")
@@ -253,14 +235,12 @@ def timeline(rows, history):
                 label = clean_choice(chosen)
             else:
                 continue
-            end = _action_destination(floor, i, scored)
-            if end is None:
+            end = positions.get(row.get("choice_result"))
+            if end is None or end <= i or floor[end]["session"] != row["session"]:
                 continue
             after = floor[end]
             if kind == "SHOP":
                 if after["kind"] != "SHOP":
-                    continue
-                if after.get("gold") == row.get("gold") and row["id"] not in scored:
                     continue
                 if row.get("shop_removal"):
                     removed = next((clean_choice(step["chosen"]) for step in floor[i + 1:end]

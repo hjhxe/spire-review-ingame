@@ -15,6 +15,23 @@ def row(session, serial, state, *, kind="EVENT", floor=4, step=None, chosen="cho
 
 
 class ReloadTests(unittest.TestCase):
+    def test_superseded_incomplete_choice_does_not_leave_warning(self):
+        abandoned = row("a", 1, "start")
+        abandoned.update(choice_status="incomplete", replay_status="missing choice result")
+        resumed = row("b", 2, "start", step=1)
+        report = review.assemble_report({}, Path("test.run"), [], [], [abandoned, resumed], [])
+        self.assertEqual([r["id"] for r in report["decisions"]], ["b:2"])
+        self.assertFalse(any("missing choice result" in message for message in report["warnings"]))
+
+    def test_result_boundary_does_not_report_superseded_outgoing_choice(self):
+        purchase = row("a", 1, "shop", kind="SHOP")
+        boundary = row("a", 2, "after-buy", kind="SHOP")
+        boundary.update(choice_status="incomplete", replay_status="missing choice result")
+        resumed = row("b", 3, "after-buy", kind="SHOP", step=1)
+        report = review.assemble_report({}, Path("test.run"), [], [], [purchase, boundary, resumed], [])
+        self.assertTrue(report["decisions"][1]["path_boundary"])
+        self.assertFalse(any("missing choice result" in message for message in report["warnings"]))
+
     def test_event_reload_discards_old_choice_and_map_but_preserves_previous_floor(self):
         rows = [row("a", 1, "earlier", floor=3), row("a", 2, "start"),
                 row("a", 3, "sword"), row("a", 4, "map", kind="MAP", chosen=""),
@@ -35,7 +52,8 @@ class ReloadTests(unittest.TestCase):
         from review_nodes import timeline
 
         purchase = row("a", 1, "shop", kind="SHOP", chosen="purchase A")
-        purchase.update(shop_purchase=True, decision_verb="CHOOSE_OPTION")
+        purchase.update(shop_purchase=True, decision_verb="CHOOSE_OPTION",
+                        choice_status="completed", choice_result="a:2")
         result = row("a", 2, "after-buy", kind="SHOP", chosen="purchase B")
         result.update(gold=90, shop_purchase=True, decision_verb="CHOOSE_OPTION")
         resumed = row("b", 3, "after-buy", kind="SHOP", step=1, chosen="leave")

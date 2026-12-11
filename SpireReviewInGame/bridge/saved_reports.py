@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 import review
 
 
-FORMAT = 5
+FORMAT = 6
 
 
 def path_for(run):

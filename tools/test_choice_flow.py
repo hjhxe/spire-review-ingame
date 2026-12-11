@@ -1,0 +1,209 @@
+"""Cancelled menu visits must agree in inference, previews and the final timeline."""
+from collections import defaultdict
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
+import review
+from choice_flow import resolve_choices
+from review_nodes import timeline
+
+mod = review.search_game()
+if mod is None:
+    raise RuntimeError("Install SpireAdvisor before running these checks.")
+sys.path.insert(0, str(mod / "server"))
+from spire import schema as s
+
+
+KINDS = {"REST": s.Kind.REST, "SHOP": s.Kind.SHOP, "EVENT": s.Kind.EVENT,
+         "CARDSELECT": s.Kind.CARD_SELECT, "CONFIRM": s.Kind.CONFIRM,
+         "MAP": s.Kind.MAP, "REWARD": s.Kind.REWARD, "CARDREWARD": s.Kind.CARD_REWARD}
+
+
+def record(serial, kind, state, action="CHOOSE_OPTION", *, floor=16, episode=1,
+           evidence="relic-state", automatic=False):
+    globals_ = defaultdict(int, {s.G.TOTAL_FLOOR: floor, s.G.N_SEATS: 1})
+    actions = np.zeros((1, s.N_COLS[s.Table.ACTIONS]), dtype='<i4')
+    actions[0, s.ActionCol.VERB] = getattr(s.Verb, action)
+    frame = SimpleNamespace(kind=KINDS[kind], episode_id=episode, step_id=serial,
+                            vocab_hash=1, gvals=globals_, n_actions=1, relic_digest=evidence,
+                            payload=bytes(s.GLOBAL_OFFSET) + state.encode(),
+                            table=lambda t: actions if t == s.Table.ACTIONS else
+                            np.zeros((0, s.N_COLS[t]), dtype='<i4'))
+    return serial, kind, automatic, frame, {"chosen_label": f"action {serial}"}, 0
+
+
+class Backend:
+    schema = s
+    mod = None
+
+    def vocab(self):
+        return None
+
+    def evaluate(self, *args):
+        return {"pwin": .5, "model": "test"}
+
+
+def flows(records, previews=()):
+    return resolve_choices(records, s, lambda a, pick, b: review.branch_waits(a, pick, b, Backend()), previews)
+
+
+def scan(records, *, inference=True, deferred=False):
+    scheduled = []
+
+    def score(backend, pending, following, session, serial, *args):
+        scheduled.append((pending[3]['serial'], serial))
+        yield
+        return [{"label": "actual", "played": True, "win": .5}]
+
+    errors = []
+    backend = Backend()
+    with (patch.object(review, "recorded_decisions", return_value=iter(records)),
+          patch.object(review, "SpireNetBackend", Backend if inference else type("OtherBackend", (), {})),
+          patch.object(review, "capture_branch_context", return_value=None),
+          patch.object(review, "iter_choice_scores", side_effect=score)):
+        rows = []
+        jobs = []
+        for row, work in review.scan_frames(Path('test-session'), [1], backend, {}, 'FOOL', errors, defer=deferred):
+            rows.append(row)
+            jobs.extend((row, field, job) for _, field, job in work)
+        for row, field, job in jobs:
+            row[field] = review.finish_scores(job)
+    return rows, scheduled, errors
+
+
+class ChoiceFlowTests(unittest.TestCase):
+    def test_cancel_then_rest_in_preview_sync_and_progressive_analysis(self):
+        records = [record(1, 'REST', 'start'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
+                   record(3, 'REST', 'start'), record(4, 'REST', 'healed', 'PROCEED')]
+        for inference, deferred in [(False, False), (True, False), (True, True)]:
+            with self.subTest(inference=inference, deferred=deferred):
+                rows, jobs, errors = scan(records, inference=inference, deferred=deferred)
+                points, _ = timeline(rows, [])
+                choices = [p for p in points if p.get('review_kind') == 'choice']
+                self.assertEqual([p['review_source'] for p in choices], ['test-session:3'])
+                self.assertEqual(rows[0]['choice_status'], 'cancelled')
+                self.assertEqual(rows[2]['choice_source'], '')
+                self.assertEqual(jobs, [(3, 4)] if inference else [])
+                self.assertEqual(errors, [])
+
+    def test_cancelled_submenu_in_each_room(self):
+        for kind in ('REST', 'SHOP', 'EVENT'):
+            with self.subTest(kind=kind):
+                result = flows([record(1, kind, 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
+                                record(3, kind, 'root', 'PROCEED')])
+                self.assertEqual(result[1].status, 'cancelled')
+
+    def test_repeated_cancel_then_confirm_keeps_only_completed_attempt(self):
+        records = [record(1, 'REST', 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
+                   record(3, 'REST', 'root'), record(4, 'CARDSELECT', 'menu', 'CANCEL'),
+                   record(5, 'REST', 'root'), record(6, 'CARDSELECT', 'menu', 'SELECT_CARD'),
+                   record(7, 'CARDSELECT', 'selected', 'CONFIRM_SELECTION'),
+                   record(8, 'REST', 'upgraded', 'PROCEED')]
+        rows, jobs, _ = scan(records)
+        self.assertEqual(jobs, [(5, 8)])
+        points, _ = timeline(rows, [])
+        self.assertEqual([p['review_source'] for p in points if p.get('review_kind') == 'choice'], ['test-session:5'])
+
+    def test_cancel_inner_confirmation_then_retry_does_not_cancel_parent(self):
+        records = [record(1, 'REST', 'root'), record(2, 'CARDSELECT', 'menu', 'SELECT_CARD'),
+                   record(3, 'CONFIRM', 'confirm', 'CANCEL'),
+                   record(4, 'CARDSELECT', 'menu', 'SELECT_CARD'),
+                   record(5, 'CONFIRM', 'confirm', 'CONFIRM_SELECTION'),
+                   record(6, 'REST', 'upgraded', 'PROCEED')]
+        self.assertEqual(flows(records)[1].end, 6)
+        self.assertEqual(scan(records)[1], [(1, 6)])
+
+    def test_completed_purchase_before_cancelled_removal_survives(self):
+        records = [record(1, 'SHOP', 'before-buy'), record(2, 'SHOP', 'after-buy'),
+                   record(3, 'CARDSELECT', 'remove-menu', 'CANCEL'),
+                   record(4, 'SHOP', 'after-buy', 'PROCEED')]
+        result = flows(records)
+        self.assertEqual(result[1].end, 2)
+        self.assertEqual(result[2].status, 'cancelled')
+        self.assertEqual(scan(records)[1], [(1, 2)])
+
+    def test_cancel_after_committed_change_does_not_undo_parent(self):
+        records = [record(1, 'SHOP', 'before-buy'), record(2, 'CARDSELECT', 'bonus-menu', 'CANCEL'),
+                   record(3, 'SHOP', 'after-buy', 'PROCEED')]
+        self.assertEqual(flows(records)[1].end, 3)
+
+    def test_nested_event_back_cancels_only_abandoned_stages(self):
+        records = [record(1, 'EVENT', 'initial'), record(2, 'EVENT', 'category'),
+                   record(3, 'EVENT', 'detail', 'CANCEL'), record(4, 'EVENT', 'category'),
+                   record(5, 'EVENT', 'result', 'PROCEED')]
+        result = flows(records)
+        self.assertEqual(result[1].end, 2)
+        self.assertEqual(result[2].status, 'cancelled')
+        self.assertEqual(result[4].end, 5)
+        self.assertEqual(scan(records)[1], [(1, 2), (4, 5)])
+
+    def test_distinct_event_stages_are_not_collapsed(self):
+        records = [record(1, 'EVENT', 'initial'), record(2, 'EVENT', 'category'),
+                   record(3, 'EVENT', 'detail'), record(4, 'EVENT', 'result', 'PROCEED')]
+        self.assertEqual(scan(records)[1], [(1, 2), (2, 3), (3, 4)])
+
+    def test_identical_state_without_cancel_does_not_erase_completed_choices(self):
+        records = [record(1, 'EVENT', 'root'), record(2, 'EVENT', 'root'),
+                   record(3, 'EVENT', 'root', 'PROCEED')]
+        self.assertEqual(scan(records)[1], [(1, 2), (2, 3)])
+
+    def test_two_purchases_and_another_cancel_are_separate(self):
+        records = [record(1, 'SHOP', 'before'), record(2, 'SHOP', 'bought-one'),
+                   record(3, 'SHOP', 'bought-two'), record(4, 'CARDSELECT', 'menu', 'CANCEL'),
+                   record(5, 'SHOP', 'bought-two', 'PROCEED')]
+        self.assertEqual(scan(records)[1], [(1, 2), (2, 3)])
+        # A shop action may be free. The timeline must use the resolved flow,
+        # not require gold to change or alternatives to finish first.
+        for inference in (False, True):
+            rows, _, _ = scan(records, inference=inference)
+            for row in rows:
+                row.update(gold=100, shop_purchase=row['kind'] == 'SHOP')
+            points, _ = timeline(rows, [])
+            self.assertEqual([p['review_source'] for p in points if p.get('review_kind') == 'choice'],
+                             ['test-session:1', 'test-session:2'])
+
+    def test_changed_relic_evidence_does_not_prove_cancellation(self):
+        records = [record(1, 'EVENT', 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
+                   record(3, 'EVENT', 'root', 'PROCEED', evidence='changed')]
+        self.assertEqual(flows(records)[1].status, 'completed')
+
+    def test_room_or_session_boundary_never_completes_or_cancels_previous_action(self):
+        for change in ({'floor': 17}, {'episode': 2}):
+            records = [record(1, 'REST', 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
+                       record(3, 'REST', 'root', 'PROCEED', **change)]
+            self.assertEqual(flows(records)[1].status, 'incomplete')
+
+    def test_missing_result_is_visible_and_not_scored(self):
+        records = [record(1, 'REST', 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL')]
+        rows, jobs, errors = scan(records)
+        self.assertEqual(jobs, [])
+        self.assertEqual(errors, [])
+        self.assertIn('当前版本无法复盘', rows[0]['replay_status'])
+        self.assertEqual(timeline(rows, [])[0], [])
+        report = review.assemble_report({}, Path('test.run'), [], [], rows, errors)
+        self.assertTrue(any('当前版本无法复盘' in message for message in report['warnings']))
+
+    def test_long_selection_does_not_complete_after_arbitrary_step_limit(self):
+        records = [record(1, 'REST', 'root')]
+        records += [record(i, 'CARDSELECT', f'selected-{i}', 'SELECT_CARD') for i in range(2, 22)]
+        records += [record(22, 'REST', 'upgraded', 'PROCEED')]
+        self.assertEqual(flows(records)[1].end, 22)
+
+    def test_automatic_snapshot_does_not_hide_cancelled_return(self):
+        records = [record(1, 'REST', 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
+                   record(3, 'REST', 'root', automatic=True), record(4, 'REST', 'root', 'PROCEED')]
+        self.assertEqual(flows(records)[1].status, 'cancelled')
+
+    def test_reward_preview_uses_same_cancellation_result(self):
+        records = [record(1, 'CARDREWARD', 'offer', 'SKIP'), record(2, 'REWARD', 'reward', 'PROCEED')]
+        self.assertEqual(flows(records, previews={1})[1].status, 'cancelled')
+
+
+if __name__ == '__main__':
+    unittest.main()

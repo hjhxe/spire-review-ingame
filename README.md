@@ -2,7 +2,7 @@
 
 **按自己的思路打完一局，再用 AI 复盘。** 尖塔复盘是《杀戮尖塔 2》的游戏内 Mod，让你保留自己探索、判断和做决定的乐趣，同时在打完后学习 AI 怎么处理同样的局面。
 
-**当前版本 `v0.10.11`** · Windows x64 · 游戏 `v0.115.0` · SpireAdvisor `1.9.0`
+**当前版本 `v0.10.12`** · Windows x64 · 游戏 `v0.115.0` · SpireAdvisor `1.9.0`
 
 ## 为什么做这个 Mod
 
@@ -28,7 +28,7 @@
 把下面整段复制给能操作你电脑的 AI 助手：
 
 ```text
-请在我的 Windows 电脑上安装「尖塔复盘 v0.10.11」。先确认《杀戮尖塔 2》版本为 v0.115.0，再依次完成以下操作。已经装好且版本符合的组件直接沿用。
+请在我的 Windows 电脑上安装「尖塔复盘 v0.10.12」。先确认《杀戮尖塔 2》版本为 v0.115.0，再依次完成以下操作。已经装好且版本符合的组件直接沿用。
 
 1. 安装 SpireAdvisor 1.9.0。下载安装包并解压，把 SpireAdvisor 文件夹放进游戏的 mods 目录。启动游戏，在设置中启用 Mod 和 SpireAdvisor。
    https://github.com/YuuLuo/spire-advisor/releases/tag/v1.9.0
@@ -38,8 +38,8 @@
 
 3. 准备 Python 3.11 或更新版本，在同一个 Python 环境里安装 numpy 和 torch，并确认两者都能导入。
 
-4. 完全退出游戏，下载并解压 SpireReview-InGame-v0.10.11.zip，运行 Install-InGame-Review.cmd。
-   https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.11
+4. 完全退出游戏，下载并解压 SpireReview-InGame-v0.10.12.zip，运行 Install-InGame-Review.cmd。
+   https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.12
 
 请直接完成下载和安装，最后从 Steam 启动游戏，在主菜单按 F4，确认能打开尖塔复盘。如果某一步需要我亲自操作，只告诉我当前要点哪里，等我完成后继续。
 ```
@@ -49,11 +49,11 @@
 1. **安装 SpireAdvisor。** 下载 `SpireAdvisor-v1.9.0-STS2-v0.115.0.zip`，解压后把 `SpireAdvisor` 文件夹放进游戏的 `mods` 目录。启动游戏，在设置中启用 Mod 和 SpireAdvisor。[下载 SpireAdvisor 1.9.0](https://github.com/YuuLuo/spire-advisor/releases/tag/v1.9.0)
 2. **放入 SpireNet 模型。** 下载常玩角色的模型或六角色整包，把 `.pt` 文件放进 `%LOCALAPPDATA%\SpireAdvisor\models\`。也可以在 SpireAdvisor 界面点击「打开模型目录」。后台模拟使用的 SpireHost 已包含在尖塔复盘安装包中。[下载 SpireNet v2.2 模型](https://github.com/YuuLuo/spirenet/releases/tag/v2.2)
 3. **准备 Python。** 使用 Python 3.11 或更新版本，并在同一个 Python 环境里安装 `numpy` 和 `torch`。如果电脑上有多个 Python 环境，可以用环境变量 `SPIRE_REVIEW_PYTHON` 指定要用的 `python.exe`。
-4. **安装尖塔复盘。** 完全退出游戏，下载并解压 `SpireReview-InGame-v0.10.11.zip`，双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用环境变量 `SPIRE_REVIEW_GAME` 指定游戏目录。[下载尖塔复盘 v0.10.11](https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.11)
+4. **安装尖塔复盘。** 完全退出游戏，下载并解压 `SpireReview-InGame-v0.10.12.zip`，双击 `Install-InGame-Review.cmd`。安装器会从 Steam 查找游戏，也可以用环境变量 `SPIRE_REVIEW_GAME` 指定游戏目录。[下载尖塔复盘 v0.10.12](https://github.com/hjhxe/spire-review-ingame/releases/tag/v0.10.12)
 
 ### 一键更新（Windows）
 
-更新前，请先确认游戏为 **v0.115.0**、SpireAdvisor 为 **1.9.0**。已安装尖塔复盘 0.10.9 或 0.10.10 的用户可直接一键升级，无需卸载。完全退出游戏，按 `Win + R`，粘贴下面这行命令并回车。
+更新前，请先确认游戏为 **v0.115.0**、SpireAdvisor 为 **1.9.0**。已安装过旧版尖塔复盘的玩家可直接一键更新，无需卸载。完全退出游戏，按 `Win + R`，粘贴下面这行命令并回车。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/hjhxe/spire-review-ingame/releases/latest/download/install.ps1 | iex"

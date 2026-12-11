@@ -572,7 +572,7 @@ def branch_waits(before, picked, following, backend):
     from branch_frames import same_room
 
     s = backend.schema
-    if not same_room(before, following) or not 1 <= following.step_id - before.step_id <= 12:
+    if not same_room(before, following):
         return False
     if before.kind == s.Kind.SHOP and following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM):
         # Purchases can open follow-up menus (enchanting, upgrading, removing,
@@ -814,6 +814,7 @@ def combat_context(frame, schema, vocab, names, seat):
 
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
                 ledger=None, ledger_vocab=None):
+    from choice_flow import resolve_choices
     from route_branches import route_choices
 
     game_dir = backend.mod.parent.parent if getattr(backend, "mod", None) else None
@@ -824,6 +825,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
         records = list(recorded_decisions(folder, entries, backend, logs, errors,
                                           ledger=ledger, vocab=ledger_vocab))
         previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
+        flows = resolve_choices(records, schema,
+                                lambda before, picked, after: branch_waits(before, picked, after, backend), previews)
         openers = menu_openers(records)
         previous = -1
         pending_choice = None
@@ -841,7 +844,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
             jobs = []
             if pending_choice is not None:
                 try:
-                    if not branch_waits(pending_choice[0], pending_choice[1], frame, backend):
+                    if serial == flows[pending_choice[3]["serial"]].end:
                         choice_before = pending_choice[3]["pwin"]
                         choice_kind = pending_choice[3]["kind"]
                         choice_source = pending_choice[3]["id"]
@@ -925,8 +928,13 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     for creature in frame.table(schema.Table.CREATURES)
                     if creature[schema.CreatureCol.KIND] == schema.CreatureKind.ENEMY
                 ))
-            if serial in previews:
-                mark["reward_preview"] = True
+            flow = flows.get(serial)
+            if flow is not None:
+                mark["choice_status"] = flow.status
+                if flow.end is not None:
+                    mark["choice_result"] = f"{folder.name}:{flow.end}"
+                if flow.status == "incomplete":
+                    mark["replay_status"] = "未录到选择完成或取消后的画面，当前版本无法复盘此选择"
             if kind == "EVENT" and game[schema.G.EVENT_FLAGS] & schema.EventFlag.ANCIENT:
                 mark["ancient"] = True
             if not game[schema.G.IN_COMBAT] and kind != "COMBAT" and vocab is not None:
@@ -993,8 +1001,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                             except (IndexError, KeyError, ValueError, RuntimeError) as exc:
                                 if len(errors) < 3:
                                     errors.append(f"有路线未完成估值（{type(exc).__name__}）。")
-            if (pending_choice is None and serial not in previews and isinstance(backend, SpireNetBackend) and pwin is not None and
-                    kind in ("CARDREWARD", "SHOP", "EVENT", "REST") and 0 <= chosen < frame.n_actions and not automatic):
+            if (pending_choice is None and flow is not None and flow.status == "completed"
+                    and isinstance(backend, SpireNetBackend) and pwin is not None):
                 action = frame.table(schema.Table.ACTIONS)[chosen, schema.ActionCol.VERB]
                 if kind == "CARDREWARD" or action == schema.Verb.CHOOSE_OPTION:
                     labels = {**prior_labels, chosen: row["chosen"]}
@@ -1139,6 +1147,13 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
     if rows and rows[0]["floor"] > 1:
         warnings.append(f"最早可用的录制在第 {rows[0]['floor']} 层。")
     rows, restarted = review_path(rows)
+    # Report missing choice results only after rollback has selected the final
+    # path. Abandoned choices and preserved result-only boundaries are not errors.
+    for row in rows:
+        if row.get("choice_status") == "incomplete" and row.get("chosen") and not row.get("path_boundary"):
+            message = f"第 {row['floor']} 层：{row['replay_status']}。"
+            if message not in warnings:
+                warnings.append(message)
     encounters = {item["floor"]: item.get("encounters", []) for item in history}
     for row in rows:
         names = encounters.get(row["floor"], [])
