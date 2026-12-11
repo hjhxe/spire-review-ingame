@@ -34,19 +34,9 @@ public static class RoomCheckpointReplay
                 byte[]? frame = null;
                 RelicEvidence? evidence = null;
                 string? error = null;
-                string? unsupported = null;
-                void Encode(Decision decision)
-                {
-                    try { encoder.EncodeDecision(decision, 1, step, 0); }
-                    catch (VocabularyException exception)
-                    {
-                        unsupported = exception.Message;
-                        throw;
-                    }
-                }
                 var policy = new ReplayPolicy(decision =>
                 {
-                    Encode(decision);
+                    encoder.EncodeDecision(decision, 1, step, 0);
                     if (step == prefix.Length)
                     {
                         frame = encoder.Payload.ToArray();
@@ -61,7 +51,7 @@ public static class RoomCheckpointReplay
                             ? decision.Episode.Run.Players[0] : null;
                         var relicsBefore = player is null ? null : RelicEvidence.Capture(player);
                         Resampler.Rerandomise(decision.Episode, encoder, seed, PileOrder.Canonical, resampleMacroState: true);
-                        Encode(decision);
+                        encoder.EncodeDecision(decision, 1, step, 0);
                         var relicsAfter = player is null ? null : RelicEvidence.Capture(player);
                         if (!SearchExtension.SameFrame(encoder.Payload, before) ||
                             (player is not null && (relicsBefore is null || relicsBefore.digest != relicsAfter?.digest)))
@@ -82,11 +72,7 @@ public static class RoomCheckpointReplay
                 var options = new EpisodeOptions { AutoSingle = false, AutoGold = false, AllowAbandon = false,
                     MaxPolicyDecisions = prefix.Length + 2 };
                 var result = session.RunEpisode(spec, policy, options);
-                Respond(output, frame, error ?? (frame is null ? result.Abort?.Signature ?? "run ended before next decision" : null), evidence, unsupported);
-            }
-            catch (VocabularyException exception)
-            {
-                Respond(output, null, exception.Message, unsupported: exception.Message);
+                Respond(output, frame, error ?? (frame is null ? result.Abort?.Signature ?? "run ended before next decision" : null), evidence);
             }
             catch (Exception exception)
             {
@@ -96,9 +82,9 @@ public static class RoomCheckpointReplay
         return 0;
     }
 
-    private static void Respond(TextWriter output, byte[]? frame, string? error, RelicEvidence? evidence = null, string? unsupported = null)
+    private static void Respond(TextWriter output, byte[]? frame, string? error, RelicEvidence? evidence = null)
     {
-        output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { frame, error, evidence, unsupported }));
+        output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { frame, error, evidence }));
     }
 
     private sealed class ReplayPolicy(Func<Decision, int> decide) : IPolicy

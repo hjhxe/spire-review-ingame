@@ -13958,7 +13958,7 @@ index 013b1ea..6333070 100644
  
      private static int MapRows(ActMap map)
 diff --git a/host/SpireHost.Obs/ObsRuntime.cs b/host/SpireHost.Obs/ObsRuntime.cs
-index dfad34c..3443070 100644
+index dfad34c..401ad16 100644
 --- a/host/SpireHost.Obs/ObsRuntime.cs
 +++ b/host/SpireHost.Obs/ObsRuntime.cs
 @@ -1,6 +1,7 @@
@@ -13980,7 +13980,7 @@ index dfad34c..3443070 100644
      ///   * a catalog that belongs to another vocabulary (catalog.vocab_hash != VOCAB_HASH);
 -    ///   * names of the running game that the vocabulary does not know (they would encode as UNK), unless
 -    ///     <paramref name="allowMissingNames"/> - which only --export-vocab passes, the command that repairs exactly that.
-+    /// Unknown names are rejected when actually used by an encoder; unrelated decisions can still run.
++    /// Unknown names use the official Advisor UNK encoding and do not block inference.
      /// </summary>
      public static Loaded Load(string? dir, bool allowMissingNames = false)
      {
@@ -14014,18 +14014,16 @@ index dfad34c..3443070 100644
          }
          if (catalog is JObj root && root.TryGetValue("vocab_hash", out object? vh) && vh != null)
          {
-@@ -104,9 +116,9 @@ public static class ObsRuntime
+@@ -104,8 +116,7 @@ public static class ObsRuntime
          }
          if (l.MissingNames > 0 && !allowMissingNames)
          {
 -            throw new VocabularyException($"vocabulary {vp} lacks {l.MissingNames} name(s) the running game uses (they would encode as UNK): " +
 -                                          string.Join(", ", l.MissingExamples) + " - re-export with --export-vocab DIR --merge " + vp);
-+            Console.Error.WriteLine($"[obs] {l.MissingNames} game names absent from the official vocabulary; affected decisions will be refused: " + string.Join(", ", l.MissingExamples));
++            Console.Error.WriteLine($"[obs] {l.MissingNames} game names absent from the official vocabulary; continuing with Advisor UNK encoding: " + string.Join(", ", l.MissingExamples));
          }
-+        l.Vocab.FailOnUnknown = !allowMissingNames;
          return l;
      }
- 
 diff --git a/host/SpireHost.Obs/Schema/SchemaV1.cs b/host/SpireHost.Obs/Schema/SchemaV1.cs
 index 861b71d..08ac08a 100644
 --- a/host/SpireHost.Obs/Schema/SchemaV1.cs
@@ -14401,6 +14399,73 @@ index 861b71d..08ac08a 100644
  }
  
  /// <summary>FOE (trailer table 18): one row per living enemy.</summary>
+diff --git a/host/SpireHost.Obs/Tests/AdvisorUnknownTests.cs b/host/SpireHost.Obs/Tests/AdvisorUnknownTests.cs
+new file mode 100644
+index 0000000..99a4c3f
+--- /dev/null
++++ b/host/SpireHost.Obs/Tests/AdvisorUnknownTests.cs
+@@ -0,0 +1,61 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using MegaCrit.Sts2.Core.Entities.Cards;
++using SpireHost.Driver;
++using SpireHost.Driver.Tools;
++using SpireHost.Obs.Encoding;
++
++namespace SpireHost.Obs.Tests;
++
++/// <summary>Real new-game card fixtures: official Advisor UNK encoding must still produce stable frames.</summary>
++public static class AdvisorUnknownTests
++{
++    private sealed class Observer : IEpisodeObserver
++    {
++        public Action<Decision>? Capture;
++        public void OnEpisodeStart(RunContext ctx) { }
++        public void OnDecision(RunContext ctx, Decision decision, int chosen, bool auto) => Capture?.Invoke(decision);
++        public void OnTerminalState(RunContext ctx, EpisodeResult provisional) { }
++        public void OnEpisodeEnd(EpisodeResult result) { }
++    }
++
++    public static object Run(HostSession session, ObsRuntime.Loaded loaded, string? output, out bool ok)
++    {
++        var facts = new List<object>();
++        ok = true;
++        if (output != null) Directory.CreateDirectory(output);
++        foreach (string card in new[] { "STRIKE_FOOL", "HARMONIC_SHIELD", "TUNE" })
++        {
++            bool captured = false, stable = false;
++            byte[]? payload = null;
++            long before = loaded.Vocab.UnknownLookups;
++            var encoder = ObsRuntime.NewEncoder(loaded);
++            encoder.Options = EncoderOptions.FromResetFlags(134216475, 0, -1);
++            var observer = new Observer { Capture = decision =>
++            {
++                if (decision.Kind != DecisionKind.Combat || captured) return;
++                captured = true;
++                encoder.EncodeDecision(decision, 1, 0, 0);
++                payload = encoder.Payload.ToArray();
++                encoder.EncodeDecision(decision, 1, 0, 0);
++                stable = EncodeChecker.SameIgnoringHostUs(payload, encoder.Payload.ToArray());
++            }};
++            EpisodeResult result = ScenarioRunner.Run(session, "advisor-unknown-" + card, async ctx =>
++            {
++                await ScenarioTools.JumpToEncounter(ctx, "CULTISTS_NORMAL");
++                await ctx.Quiescence();
++                await ScenarioTools.AddCard(ctx, card, PileType.Hand);
++            }, character: "FOOL", stopWhen: _ => captured,
++                options: new EpisodeOptions { MaxPolicyDecisions = 5, MaxCombatTurns = 2 }, observer: observer);
++            long unknown = loaded.Vocab.UnknownLookups - before;
++            bool passed = captured && stable && payload != null && result.Abort == null &&
++                (card == "STRIKE_FOOL" ? unknown == 0 : unknown > 0);
++            ok &= passed;
++            if (passed && output != null) File.WriteAllBytes(Path.Combine(output, card + ".bin"), payload!);
++            facts.Add(new { card, passed, stable, unknown_lookups = unknown, bytes = payload?.Length, abort = result.Abort?.Message });
++        }
++        return facts;
++    }
++}
 diff --git a/host/SpireHost.Obs/Tests/PublicInputsV2Tests.cs b/host/SpireHost.Obs/Tests/PublicInputsV2Tests.cs
 index 10e9ac6..9cac57a 100644
 --- a/host/SpireHost.Obs/Tests/PublicInputsV2Tests.cs
@@ -14415,7 +14480,7 @@ index 10e9ac6..9cac57a 100644
                          EncodedPair epAfter = EncodePair(l, ctx, d, Flags6939);
                          CheckClean(epAfter, "relics-after");
 diff --git a/host/SpireHost.Obs/Tests/SelfTest.cs b/host/SpireHost.Obs/Tests/SelfTest.cs
-index ed9c8b1..17f60fc 100644
+index ed9c8b1..aae0fca 100644
 --- a/host/SpireHost.Obs/Tests/SelfTest.cs
 +++ b/host/SpireHost.Obs/Tests/SelfTest.cs
 @@ -57,7 +57,7 @@ public static class SelfTest
@@ -14423,53 +14488,34 @@ index ed9c8b1..17f60fc 100644
          string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "calc_fool", "structured_obs", "calc_shiv", "calc_insatiable", "public_inputs_v2", "calc_truth2", "calc_truth3", "calc_truth4", "leak" };
          // Phase H5: the multi-seat cases are opt-in (--cases frames_mp,protocol_mp,leak_team); the default list is the H1 list.
 -        string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team" };
-+        string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team", "strict_vocab" };
++        string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team", "advisor_unknown_cards" };
          string[] only = (a.Get("cases") ?? string.Join(",", all)).Split(',', StringSplitOptions.RemoveEmptyEntries);
          foreach (string n in only)
          {
-@@ -68,6 +68,10 @@ public static class SelfTest
+@@ -68,6 +68,14 @@ public static class SelfTest
              }
          }
          bool Want(string n) => Array.IndexOf(only, n) >= 0;
-+        if (Want("strict_vocab"))
++        long allowedUnknownLookups = 0;
++        if (Want("advisor_unknown_cards"))
 +        {
-+            cases.Add(StrictVocabCase());
++            long before = l.Vocab.UnknownLookups;
++            object unknown = AdvisorUnknownTests.Run(session, l, a.Get("unknown-frames"), out bool unknownOk);
++            cases.Add(new Case { Name = "advisor_unknown_cards", Ok = unknownOk, Detail = unknown });
++            allowedUnknownLookups = l.Vocab.UnknownLookups - before;
 +        }
          if (Want("vocab"))
          {
              cases.Add(VocabCase(l));
-@@ -242,6 +246,31 @@ public static class SelfTest
- 
-     // ---------------------------------------------------------------------------------------------- vocab
- 
-+    private static Case StrictVocabCase()
-+    {
-+        var vocab = new VocabSet();
-+        vocab.GetOrAdd("card").Add("KNOWN");
-+        var unknown = new MegaCrit.Sts2.Core.Models.ModelId("CARD", "UNRECOGNIZED_TEST_CARD");
-+        // Populate the non-strict model cache before enabling strict mode.
-+        bool ok = vocab.ModelIdOf("card", unknown) == VocabSet.UnkId;
-+        vocab.FailOnUnknown = true;
-+        int refused = 0;
-+        void Reject(Action lookup)
-+        {
-+            try { lookup(); }
-+            catch (VocabularyException) { refused++; }
-+        }
-+        for (int i = 0; i < 2; i++)
-+        {
-+            Reject(() => vocab.Id("card", "UNRECOGNIZED_TEST_CARD"));
-+            Reject(() => vocab.ModelIdOf("card", unknown));
-+            Reject(() => vocab.Id("missing_category", "NAME"));
-+            Reject(() => vocab.ModelIdOf("missing_category", unknown));
-+        }
-+        ok &= refused == 8 && vocab.Id("card", "KNOWN") == 2 && vocab.Id("card", null) == 0;
-+        return new Case { Name = "strict_vocab", Ok = ok, Detail = new { refused, expected = 8 } };
-+    }
-+
-     private static Case VocabCase(ObsRuntime.Loaded l)
-     {
-         VocabSet fresh = VocabExport.BuildFresh(GameAssemblies.Sts2Sha256);
+@@ -180,7 +188,7 @@ public static class SelfTest
+         // No name of a real run may encode as UNK: every lookup of every case above went through the one vocabulary.
+         // (The synthetic and leak cases plant nothing the vocabulary does not know.)
+         long unk = l.Vocab.UnknownLookups;
+-        cases.Add(new Case { Name = "no_unk_lookups", Ok = unk == 0, Detail = new { vocabulary_unk_lookups = unk, names = l.Vocab.UnknownLog.Distinct().ToList() } });
++        cases.Add(new Case { Name = "expected_vocab_lookups", Ok = unk == allowedUnknownLookups, Detail = new { vocabulary_unk_lookups = unk, expected_unknown_lookups = allowedUnknownLookups, names = l.Vocab.UnknownLog.Distinct().ToList() } });
+         bool ok = cases.All(c => c.Ok);
+         HostJson.Emit(new
+         {
 diff --git a/host/SpireHost.Obs/Vocab/Templates.cs b/host/SpireHost.Obs/Vocab/Templates.cs
 index 6f7af6c..f31e49c 100644
 --- a/host/SpireHost.Obs/Vocab/Templates.cs
@@ -14538,60 +14584,6 @@ index 6f7af6c..f31e49c 100644
      }
  
      private static readonly Dictionary<Type, bool> s_displayOverride = new Dictionary<Type, bool>();
-diff --git a/host/SpireHost.Obs/Vocab/Vocab.cs b/host/SpireHost.Obs/Vocab/Vocab.cs
-index 406df69..1937721 100644
---- a/host/SpireHost.Obs/Vocab/Vocab.cs
-+++ b/host/SpireHost.Obs/Vocab/Vocab.cs
-@@ -86,7 +86,11 @@ public sealed class VocabSet
-         {
-             return PadId;
-         }
--        Category c = _cats[cat];
-+        if (!_cats.TryGetValue(cat, out Category? c))
-+        {
-+            ReportUnknown(cat, name);
-+            return UnkId;
-+        }
-         if (c.Index.TryGetValue(name, out int id))
-         {
-             return id;
-@@ -111,7 +115,11 @@ public sealed class VocabSet
-         {
-             return PadId;
-         }
--        Category c = _cats[cat];
-+        if (!_cats.TryGetValue(cat, out Category? c))
-+        {
-+            ReportUnknown(cat, id.Entry);
-+            return UnkId;
-+        }
-         if (c.ByModelId.TryGetValue(id, out int v))
-         {
-             return v;
-@@ -125,8 +133,23 @@ public sealed class VocabSet
-         return v;
-     }
- 
-+    private bool _failOnUnknown;
-+    public bool FailOnUnknown
-+    {
-+        get => _failOnUnknown;
-+        set
-+        {
-+            if (value && !_failOnUnknown)
-+                foreach (Category category in _cats.Values)
-+                    category.ByModelId.Clear();
-+            _failOnUnknown = value;
-+        }
-+    }
-+
-     private void ReportUnknown(string cat, string name)
-     {
-+        if (FailOnUnknown)
-+            throw new SpireHost.Obs.VocabularyException("当前 Advisor 词表未收录局面字段：" + cat + "/" + name + "；未生成备选胜率。");
-         UnknownLookups++;
-         if (UnknownLog.Count < 64)
-         {
 diff --git a/host/make-publicized.ps1 b/host/make-publicized.ps1
 index 528048e..0d865b6 100644
 --- a/host/make-publicized.ps1

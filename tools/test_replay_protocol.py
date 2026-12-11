@@ -1,4 +1,4 @@
-"""The host must not silently discard its reason for refusing an estimate."""
+"""Replay frames use the official Advisor encoding without a second refusal protocol."""
 import io
 import json
 from pathlib import Path
@@ -11,15 +11,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/
 from room_replay import ReplayProcess
 
 
-class ReplayRefusalTests(unittest.TestCase):
-    def test_unsupported_state_keeps_reason_and_cannot_return_a_frame(self):
+class ReplayProtocolTests(unittest.TestCase):
+    def test_returned_frame_and_evidence_pass_through_unchanged(self):
         replay = ReplayProcess(Path("unused"))
         replay.process = SimpleNamespace(stdin=io.StringIO())
         replay.messages = Queue()
-        reason = "当前 Advisor 词表未收录局面字段：var_name/test；未生成备选胜率。"
-        replay.messages.put(json.dumps({"unsupported": reason, "frame": "AAAA"}))
-        with self.assertRaisesRegex(RuntimeError, "var_name/test"):
-            replay.request(Path("test.save"), [], 0)
+        replay.messages.put(json.dumps({"frame": "AQID", "evidence": {"digest": "test"}, "error": None}))
+        self.assertEqual(replay.request(Path("test.save"), [], 0), b"\x01\x02\x03")
+        self.assertEqual(replay.evidence, {"digest": "test"})
 
     def test_missing_checkpoint_probe_still_returns_no_frame(self):
         replay = ReplayProcess(Path("unused"))

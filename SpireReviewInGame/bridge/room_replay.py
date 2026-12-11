@@ -16,7 +16,7 @@ from threading import Thread
 
 import review
 
-REVISION = 18
+REVISION = 19
 SAMPLES = 3
 ENGINE = review.HERE.parent / "replay-engine"
 
@@ -84,8 +84,6 @@ class ReplayProcess:
             if response is None:
                 raise EOFError
             response = json.loads(response)
-            if response.get("unsupported"):
-                raise RuntimeError(response["unsupported"])
             self.evidence = response.get("evidence")
             return base64.b64decode(response["frame"], validate=True) if response.get("frame") else None
         except (OSError, Empty, EOFError, ValueError) as exc:
