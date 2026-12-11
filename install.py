@@ -70,7 +70,7 @@ def prepare_replay(staged, game, advisor):
         raise RuntimeError("无法准备房间重放所需的游戏文件：" + result.stderr.strip())
     vocab = engine / "host/vocab"
     vocab.mkdir(exist_ok=True)
-    for name in ("vocab.json", "catalog.json"):
+    for name in ("vocab.json", "catalog.json", "fair-localization-eng.json"):
         shutil.copy2(advisor / "vocab" / name, vocab / name)
     return engine
 
@@ -95,10 +95,10 @@ def install():
     mods = advisor.parent.resolve()
     game = mods.parent
     version = review.read_json(game / "release_info.json").get("version")
-    if version != "v0.114.0":
-        raise RuntimeError(f"这版复盘 Mod 对应游戏 v0.114.0。检测到 {version}。")
-    if review.read_json(advisor / "SpireAdvisor.json").get("version") != "1.7.4":
-        raise RuntimeError("没有检测到已验证的 SpireAdvisor 1.7.4。")
+    if version != "v0.115.0":
+        raise RuntimeError(f"这版复盘 Mod 对应游戏 v0.115.0。检测到 {version}。")
+    if review.read_json(advisor / "SpireAdvisor.json").get("version") != "1.9.0":
+        raise RuntimeError("没有检测到已验证的 SpireAdvisor 1.9.0。")
     if not (PACKAGE / f"{MOD_ID}.dll").is_file():
         raise RuntimeError("没有找到 Mod 的 DLL，请先解压完整安装包。")
     package_version = review.read_json(PACKAGE / f"{MOD_ID}.json")["version"]

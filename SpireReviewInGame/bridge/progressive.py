@@ -109,8 +109,11 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
                 if isinstance(exc, StopIteration):
                     if exc.value:
                         row[field] = exc.value
-                elif len(errors) < 3:
-                    errors.append(f"有备选分支未完成估值（{type(exc).__name__}）。")
+                else:
+                    row["replay_status"] = f"备选未估值：{exc}"
+                    row["alternatives_blocked"] = True
+                    if len(errors) < 3:
+                        errors.append(row["replay_status"])
                 del alternatives[picked]
                 by_floor[row["floor"]].remove(picked)
                 if picked == source:
