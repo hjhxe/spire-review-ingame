@@ -18,24 +18,6 @@ def comparable(before, after):
             and before["pwin"] is not None and after["pwin"] is not None)
 
 
-def ancient_choice_results(before, evaluated, actual_win):
-    options = before.get("ancient_options") or before.get("top", [])
-    results = [{**item, "win": actual_win} if item.get("played") and actual_win is not None else item
-               for item in evaluated]
-    for option in options:
-        label = clean_choice(option["label"])
-        if not label or any(
-            label == item["label"] or item["label"].startswith(label + " · ")
-            or (option.get("played") and item.get("played"))
-            for item in results
-        ):
-            continue
-        results.append({**option, "label": label, "win": actual_win if option.get("played") else None})
-    return sorted(results, key=lambda item: (
-        item.get("win") is not None, item.get("win") or 0, item.get("prob") or 0,
-    ), reverse=True)
-
-
 def _point(before, after, label, kind):
     category = kind
     if kind == "choice":
@@ -49,27 +31,27 @@ def _point(before, after, label, kind):
         replay_status=before.get("replay_status", ""),
         review_before=before["pwin"] if comparable(before, after) else None,
         review_label=label, review_source=before["id"],
-        choice_results=(after["choice_results"] if after.get("choice_source") == before["id"] else []),
+        comparison=before.get("comparison", "") if kind == "choice" else "",
+        conservative_loss=before.get("conservative_loss") if kind == "choice" else None,
+        choice_results=before.get("estimates", []) if kind == "choice" else [],
     )
     if kind == "fight" and before.get("reloaded"):
         result["reloaded"] = True
-    if category == "ancient":
-        result["choice_results"] = ancient_choice_results(before, result["choice_results"], result["pwin"])
-    if category == "card" and not result["choice_results"]:
-        result["choice_results"] = [
-            dict(option, win=after["pwin"] if option["played"] and comparable(before, after) else None)
-            for option in before.get("card_options", ())
-        ]
-    if kind == "choice" and before["kind"] not in {"CARDREWARD", "BUNDLE"}:
+    if kind == "choice":
+        if not result["choice_results"]:
+            options = before.get("ancient_options" if category == "ancient" else "card_options", ())
+            result["choice_results"] = [dict(option, win=None) for option in options]
         result["effects"] = effects(before, after)
-    played = next((option for option in result["choice_results"]
-                   if option.get("played") and option.get("win") is not None), None)
-    if played is not None:
-        # The node's result must be the same estimate as the played option; a
-        # transient display frame may otherwise leave the two inconsistent.
-        result["pwin"] = played["win"]
-        if after.get("model"):
-            result["model"] = after["model"]
+        # Keep the full transaction for the tooltip. The child row only
+        # needs the rewards when the transaction already names its cost.
+        if "relic_state" in before and "relic_state" in after:
+            gained = Counter(after["relic_state"]) - Counter(before["relic_state"])
+            result["rewards_label"] = "、".join(name for name in gained.elements() if name)
+        # The curve uses the verified recorded outcome. Never substitute a
+        # branch average, including at ancient and card-choice nodes.
+        if before.get("actual_win") is not None:
+            result["pwin"] = before["actual_win"]
+            result["model"] = before["model"]
     return result
 
 
@@ -90,8 +72,14 @@ def effects(before, after):
         for change, word in ((right - left, "获得"), (left - right, "失去或用掉")):
             result.extend(f"{word}{item}「{name}」" + (f" ×{count}" if count > 1 else "")
                           for name, count in change.items() if name)
+    return result + deck_changes(before, after)
+
+
+def deck_changes(before, after):
+    result = []
     if "deck_state" not in before or "deck_state" not in after:
         return result
+
     def cards(frame):
         counts = Counter()
         for name, level, enchant, count in frame["deck_state"]:
@@ -169,7 +157,7 @@ def timeline(rows, history):
         routes = []
         purchases = []
         encounters = iter(record.get("encounters", []))
-        last_shop = None
+        shop_entry = last_shop = None
 
         def anchor(i, label):
             anchors.setdefault(i, {**floor[i], "stage": label})
@@ -180,6 +168,7 @@ def timeline(rows, history):
                 purchases = []
             if row["kind"] == "SHOP":
                 if last_shop is None:
+                    shop_entry = i
                     anchor(i, "进入商店")
                 last_shop = i
             if row["kind"] == "MAP":
@@ -190,7 +179,10 @@ def timeline(rows, history):
                         continue
                     before = floor[last_shop]
                     leave = _point(before, row, "离开商店", "shop")
-                    leave.update(shop_purchases=purchases, gold_before=before.get("gold"), gold_after=row.get("gold"))
+                    # The exit win-rate change covers the last click, but the
+                    # purchase list and gold balance cover the entire visit.
+                    leave.update(shop_purchases=purchases, gold_before=floor[shop_entry].get("gold"),
+                                 gold_after=row.get("gold"))
                     summaries.append((i, last_shop, leave))
                     last_shop = None
                     purchases = []

@@ -523,6 +523,16 @@ def branch_label(frame, index, schema, vocab, names):
         key = vocab.name(category, int(id_))
         return names.get(category, {}).get(key) or asset_name(key)
 
+    if frame.kind == schema.Kind.BUNDLE:
+        action = frame.table(schema.Table.ACTIONS)[index]
+        if action[schema.ActionCol.VERB] == schema.Verb.SKIP:
+            return "跳过卡牌包"
+        option = frame.table(schema.Table.OPTIONS)[action[schema.ActionCol.SRC_ROW]]
+        group = int(option[schema.OptionCol.GROUP])
+        cards = [title("card", card[schema.CardCol.CARD_ID]) + "+" * int(card[schema.CardCol.UPGRADE_LEVEL])
+                 for card in frame.table(schema.Table.CARDS)
+                 if card[schema.CardCol.ZONE] == schema.Zone.OFFER and card[schema.CardCol.AUX] == group]
+        return f"卡牌包 {group + 1}" + (" · " + "、".join(cards) if cards else "")
     if frame.kind == schema.Kind.CARD_REWARD:
         action = frame.table(schema.Table.ACTIONS)[index]
         if action[schema.ActionCol.VERB] == schema.Verb.SKIP:
@@ -574,14 +584,12 @@ def branch_waits(before, picked, following, backend):
     s = backend.schema
     if not same_room(before, following):
         return False
-    if before.kind == s.Kind.SHOP and following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM):
-        # Purchases can open follow-up menus (enchanting, upgrading, removing,
-        # etc.). The purchase is only settled after those menus have finished.
+    # A visible child menu is also a decision of its own. Settle the
+    # parent only after the same menus that the simulated policy resolves.
+    if following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM, s.Kind.BUNDLE, s.Kind.CARD_REWARD):
         return True
     if before.kind == s.Kind.EVENT and following.kind == s.Kind.REWARD:
         return backend.vocab().name("event", before.gvals[s.G.EVENT_ID]) == "THE_LEGENDS_WERE_TRUE"
-    if before.kind in (s.Kind.EVENT, s.Kind.REST) and following.kind in (s.Kind.CARD_SELECT, s.Kind.CONFIRM):
-        return True
     return False
 
 
@@ -721,25 +729,6 @@ def reward_previews(trace, schema):
     return previews
 
 
-def menu_openers(records):
-    """For every recorded menu frame, the frame that opened it (the last frame of another kind).
-
-    Backing out of a menu returns to the screen the player came from.  The recorder
-    already has that frame, so a "skip / back" alternative can reuse it instead of
-    rebuilding the pre-menu state by guessing which fields to undo.
-    """
-    result = {}
-    earlier = []
-    for record in records:
-        serial, kind, automatic, frame, actual, chosen = record
-        if automatic:
-            continue
-        opener = next((item[3] for item in reversed(earlier) if item[1] != kind), None)
-        result[serial] = opener
-        earlier.append(record)
-    return result
-
-
 def combat_context(frame, schema, vocab, names, seat):
     """Visible combat state from this exact pre-action frame, never a replay forecast."""
     creatures = frame.table(schema.Table.CREATURES)
@@ -813,9 +802,9 @@ def combat_context(frame, schema, vocab, names, seat):
 
 
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
-                ledger=None, ledger_vocab=None):
+                ledger=None, ledger_vocab=None, route_picks=None):
     from choice_flow import resolve_choices
-    from route_branches import route_choices
+    from route_branches import landing_action, route_choices
 
     game_dir = backend.mod.parent.parent if getattr(backend, "mod", None) else None
     names = game_choice_titles(game_dir) if game_dir else {}
@@ -827,40 +816,35 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
         previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
         flows = resolve_choices(records, schema,
                                 lambda before, picked, after: branch_waits(before, picked, after, backend), previews)
-        openers = menu_openers(records)
         previous = -1
-        pending_choice = None
-        for serial, kind, automatic, frame, actual, chosen in records:
+        pending_by_end = defaultdict(list)
+        for pos, (serial, kind, automatic, frame, actual, chosen) in enumerate(records):
+            if kind == "MAP" and not automatic and chosen == -1:
+                # The full scan sees the next floor. A later per-floor scan can
+                # reuse only this confirmed action, keyed by session and serial.
+                key = (folder.name, serial)
+                confirmed = route_picks.get(key) if route_picks is not None else None
+                if confirmed is None and pos + 1 < len(records) and records[pos + 1][0] == serial + 1:
+                    confirmed = landing_action(frame, records[pos + 1][3], schema)
+                    if confirmed is not None and route_picks is not None:
+                        route_picks[key] = confirmed
+                if confirmed is not None:
+                    chosen = confirmed
             payload = frame.payload
             seats = frame.table(schema.Table.SEATS)
             seat = seats[0] if len(seats) else None
             hp = int(seat[schema.SeatCol.HP]) if seat is not None else None
             health = int(seat[schema.SeatCol.MAX_HP]) if seat is not None else None
             game = frame.gvals
-            choice_results = []
-            choice_before = None
-            choice_kind = ""
-            choice_source = ""
             jobs = []
-            if pending_choice is not None:
-                try:
-                    if serial == flows[pending_choice[3]["serial"]].end:
-                        choice_before = pending_choice[3]["pwin"]
-                        choice_kind = pending_choice[3]["kind"]
-                        choice_source = pending_choice[3]["id"]
-                        work = iter_choice_scores(backend, pending_choice, frame, tracker, serial, expected,
-                                                  replay, folder, entries, logs)
-                        if defer:
-                            jobs.append((choice_source, "choice_results", work))
-                        else:
-                            choice_results = finish_scores(work)
-                        pending_choice = None
-                    else:
-                        pending_choice[5].append(frame)
-                except (IndexError, KeyError, ValueError, RuntimeError) as exc:
-                    pending_choice = None
-                    if len(errors) < 3:
-                        errors.append(f"有备选分支未完成估值（{type(exc).__name__}）。")
+            for pending in pending_by_end.pop(serial, ()):
+                origin = pending[3]
+                work = iter_choice_scores(backend, pending, frame, tracker, serial, expected,
+                                          replay, folder, entries, logs)
+                if defer:
+                    jobs.append((origin["id"], "estimates", work))
+                else:
+                    origin["estimates"] = finish_scores(work)
             try:
                 result = backend.evaluate(frame, payload, tracker, serial, previous, automatic, expected)
             except Exception as exc:
@@ -964,21 +948,18 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 round=int(game[schema.G.COMBAT_ROUND]), automatic=automatic,
                 hp=hp, max_hp=health, predicted_hp=probability(result.get("hp_pred")), pwin=pwin, model=model,
                 chosen=chosen_label, gold=int(seat[schema.SeatCol.GOLD]) if seat is not None else None,
-                top=top, context=context, choice_results=choice_results, choice_before=choice_before,
-                choice_kind=choice_kind, choice_source=choice_source, **mark,
+                top=top, context=context, **mark,
             )
             if mark.get("ancient") and not automatic and vocab is not None and mark.get("decision_verb") == "CHOOSE_OPTION":
                 from event_branches import event_actions
                 from review_nodes import clean_choice
 
-                weights = {option.get("row"): probability(option.get("prob"))
-                           for option in alternatives if not option.get("banned")}
                 row["ancient_options"] = [
                     dict(label=clean_choice(prior_labels.get(index) or branch_label(frame, index, schema, vocab, names)),
-                         prob=weights.get(index), played=index == chosen)
+                         played=index == chosen)
                     for index in event_actions(frame, vocab)
                 ]
-            if kind == "CARDREWARD" and not automatic and vocab is not None:
+            if kind in ("CARDREWARD", "BUNDLE") and not automatic and vocab is not None:
                 row["card_options"] = [
                     dict(label=branch_label(frame, index, schema, vocab, names), played=index == chosen)
                     for index in card_reward_options(frame, schema)
@@ -986,6 +967,9 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
             if kind == "MAP" and not automatic:
                 choices = route_choices(frame, chosen, schema, vocab or getattr(backend, "vocab_obj", None))
                 if choices:
+                    if actual.get("chosen", -1) == -1:
+                        row["chosen"] = choices[chosen][1]
+                        row["route_confirmed_by_landing"] = True
                     row["route_options"] = [dict(label=label, played=index == chosen)
                                             for index, (_, label) in choices.items()]
                     if isinstance(backend, SpireNetBackend) and pwin is not None and result.get("model") == model:
@@ -1001,13 +985,15 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                             except (IndexError, KeyError, ValueError, RuntimeError) as exc:
                                 if len(errors) < 3:
                                     errors.append(f"有路线未完成估值（{type(exc).__name__}）。")
-            if (pending_choice is None and flow is not None and flow.status == "completed"
+            if (flow is not None and flow.status == "completed"
                     and isinstance(backend, SpireNetBackend) and pwin is not None):
-                action = frame.table(schema.Table.ACTIONS)[chosen, schema.ActionCol.VERB]
-                if kind == "CARDREWARD" or action == schema.Verb.CHOOSE_OPTION:
-                    labels = {**prior_labels, chosen: row["chosen"]}
-                    pending_choice = (frame, chosen, labels, row, capture_branch_context(backend, tracker), [],
-                                      openers.get(serial))
+                labels = {**prior_labels, chosen: row["chosen"]}
+                if kind == "BUNDLE" and vocab is not None:
+                    labels = {index: branch_label(frame, index, schema, vocab, names)
+                              for index in card_reward_options(frame, schema)}
+                    row["chosen"] = labels.get(chosen, row["chosen"])
+                pending_by_end[flow.end].append((frame, chosen, labels, row,
+                                                 capture_branch_context(backend, tracker)))
             if not automatic:
                 previous = chosen
             yield row, jobs
@@ -1161,7 +1147,10 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
             row["encounter"] = names[0]
     points, battles = review_timeline(rows, history)
     for row in (*points, *rows):
-        for internal in ("deck_state", "relic_state", "potion_state", "used_potion"):
+        if row.get("review_kind") != "choice":
+            row.pop("comparison", None)
+            row.pop("conservative_loss", None)
+        for internal in ("deck_state", "relic_state", "potion_state", "used_potion", "actual_win", "estimates"):
             row.pop(internal, None)
     if restarted:
         floors = "、".join(map(str, dict.fromkeys(restarted)))

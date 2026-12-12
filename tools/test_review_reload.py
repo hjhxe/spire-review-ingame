@@ -64,6 +64,29 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual([p["review_label"] for p in choices], ["purchase A"])
         self.assertEqual((choices[0]["gold_before"], choices[0]["gold_after"]), (100, 90))
 
+    def test_shop_summary_uses_entry_balance_but_exit_action_win_rate(self):
+        from review_nodes import timeline
+
+        rows = []
+        for i, (kind, balance, verb) in enumerate([
+            ("SHOP", 514, "CHOOSE_OPTION"), ("SHOP", 414, "CHOOSE_OPTION"),
+            ("SHOP", 339, "PROCEED"), ("MAP", 339, ""), ("SHOP", 339, "CHOOSE_OPTION"),
+            ("SHOP", 261, "CHOOSE_OPTION"), ("SHOP", 225, "PROCEED"), ("MAP", 225, "TRAVEL")
+        ]):
+            item = row("s", i, str(i), kind=kind, chosen=str(i) if verb else "")
+            item.update(gold=balance, pwin=1 - .01 * i, decision_verb=verb)
+            if verb == "CHOOSE_OPTION":
+                item.update(shop_purchase=True, choice_status="completed", choice_result=f"s:{i + 1}")
+            rows.append(item)
+        points, _ = timeline(rows, [])
+        summary, = [p for p in points if p.get("review_kind") == "shop"]
+        self.assertEqual((summary["gold_before"], summary["gold_after"]), (514, 225))
+        self.assertEqual(summary["review_before"], rows[-2]["pwin"])
+        self.assertEqual(summary["shop_purchases"], ["0", "1", "4", "5"])
+        self.assertEqual([(p["gold_before"], p["gold_after"]) for p in points
+                          if p.get("review_kind") == "choice"],
+                         [(514, 414), (414, 339), (339, 261), (261, 225)])
+
     def test_map_preview_same_session_is_not_reload(self):
         rows = [row("a", 1, "shop", kind="SHOP"), row("a", 2, "map", kind="MAP"),
                 row("a", 3, "shop", kind="SHOP")]

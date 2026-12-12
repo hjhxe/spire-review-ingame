@@ -304,6 +304,7 @@ internal sealed class ReviewView : IDisposable
     private readonly CanvasLayer _layer;
     private readonly Button _open;
     private readonly Control _overlay;
+    private readonly Control _help;
     private readonly ItemList _runs;
     private readonly Button _analyze;
     private readonly Button _reanalyze;
@@ -317,6 +318,8 @@ internal sealed class ReviewView : IDisposable
     private readonly Button _previousPoint;
     private readonly Button _nextPoint;
     private readonly Label _details;
+    private readonly VBoxContainer _comparison;
+    private readonly ScrollContainer _detailScroll;
     private readonly Label _notes;
     private readonly Control _chart;
     private readonly ItemList _items;
@@ -394,6 +397,13 @@ internal sealed class ReviewView : IDisposable
         var title = Label("尖塔复盘", 32, Gold);
         title.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         header.AddChild(title);
+        // The CJK full-width mark has asymmetric side bearings in the game font.
+        var help = Button("?");
+        help.Alignment = HorizontalAlignment.Center;
+        help.CustomMinimumSize = new Vector2(42, 34);
+        help.TooltipText = "常见问题与分析说明";
+        help.AddThemeFontSizeOverride("font_size", 19);
+        header.AddChild(help);
         var close = Button("关闭  Esc");
         header.AddChild(close);
         close.Pressed += Toggle;
@@ -514,15 +524,17 @@ internal sealed class ReviewView : IDisposable
             else
                 _scope.Remove(category);
             _scopeMenu.Text = _scope.Count == ScopeOptions.Length ? "范围 ▾" : $"范围 {_scope.Count}/{ScopeOptions.Length} ▾";
-            RefreshReviewList(scopeChanged: true);
+            RefreshReviewList();
         };
         listHeader.AddChild(_scopeMenu);
         _sort = new OptionButton();
         _sort.AddThemeFontOverride("font", _font);
         _sort.AddThemeFontSizeOverride("font_size", 16);
         _sort.AddItem("按楼层");
-        _sort.AddItem("按胜率变化（恶手排行）");
-        _sort.ItemSelected += _ => RefreshReviewList();
+        _sort.AddItem("按胜率变化");
+        _sort.AddItem("按选择损失（恶手排行）");
+        _sort.TooltipText = "胜率变化按本局结果计算。若能确认有更好的选项，但无法确定哪项最佳，按保守损失上榜。无法确认实选落后或估值不完整时不上榜。";
+        _sort.ItemSelected += _ => RefreshReviewList(orderChanged: true);
         listHeader.AddChild(_sort);
         _items = ListWidget();
         ranking.AddChild(_items);
@@ -531,17 +543,125 @@ internal sealed class ReviewView : IDisposable
         var detailSurface = Surface(information, 216);
         var detail = Vertical(detailSurface, 5);
         detail.AddChild(Label("节点详情", 20, Gold));
-        var scroll = new ScrollContainer { HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
-        scroll.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
-        detail.AddChild(scroll);
+        _detailScroll = new ScrollContainer { HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
+        _detailScroll.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
+        detail.AddChild(_detailScroll);
+        var content = Vertical(_detailScroll, 6);
+        content.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         _details = Label("点曲线或左侧一条记录查看。", 17, Ink, wrap: true);
-        _details.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        scroll.AddChild(_details);
+        content.AddChild(_details);
+        _comparison = Vertical(content, 6);
 
         _notes = Label("", 15, Muted, wrap: true);
         main.AddChild(_notes);
+        _help = BuildHelp(help);
+        _overlay.Hidden += _help.Hide;
         Switch(Tab.Curve);
         UpdateActions();
+    }
+
+    private Control BuildHelp(Button opener)
+    {
+        var shade = new ColorRect
+        {
+            Visible = false, Color = new Color(0.02f, 0.025f, 0.03f, .8f),
+            MouseFilter = Control.MouseFilterEnum.Stop, MouseForcePassScrollEvents = false
+        };
+        _overlay.AddChild(shade);
+        Fill(shade);
+        var center = new CenterContainer();
+        shade.AddChild(center);
+        Fill(center);
+        var panel = new PanelContainer();
+        center.AddChild(panel);
+        panel.AddThemeStyleboxOverride("panel", Box(Panel, Gold, 2, 20));
+        void Resize() => panel.CustomMinimumSize = new Vector2(
+            Math.Min(820, shade.Size.X * .92f), Math.Min(760, shade.Size.Y * .9f));
+        shade.Resized += Resize;
+
+        var layout = Vertical(panel, 12);
+        var header = Row(layout, 8);
+        var title = Label("复盘说明", 27, Gold);
+        title.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        header.AddChild(title);
+        var close = Button("关闭  Esc");
+        header.AddChild(close);
+        close.Pressed += shade.Hide;
+        shade.Hidden += () => { if (opener.IsVisibleInTree()) opener.GrabFocus(); };
+
+        var scroll = new ScrollContainer
+        {
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            SizeFlagsVertical = Control.SizeFlags.ExpandFill, FollowFocus = true
+        };
+        layout.AddChild(scroll);
+        var body = Vertical(scroll, 9);
+        body.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        body.AddChild(Label("基础概念", 20, Gold));
+        var concepts = Vertical(Surface(body, 0), 7);
+        foreach (var (term, definition) in ReviewHelp.Concepts)
+        {
+            var line = Row(concepts, 12);
+            var name = Label(term, 17, Mark);
+            name.CustomMinimumSize = new Vector2(84, 0);
+            line.AddChild(name);
+            var description = Label(definition, 17, Ink, wrap: true);
+            description.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            line.AddChild(description);
+        }
+        body.AddChild(Label("常见问题", 20, Gold));
+        var items = new List<(Button Button, Label Answer)>();
+        void Expand(int selected)
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                var (button, answer) = items[i];
+                answer.Visible = i == selected;
+                button.Text = (answer.Visible ? "▾  " : "▸  ") + "Q：" + ReviewHelp.Questions[i].Question;
+                button.AddThemeColorOverride("font_color", answer.Visible ? Mark : Ink);
+            }
+        }
+        foreach (var (_, text) in ReviewHelp.Questions)
+        {
+            var index = items.Count;
+            var question = Button("");
+            question.Alignment = HorizontalAlignment.Left;
+            question.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+            question.AddThemeFontSizeOverride("font_size", 17);
+            body.AddChild(question);
+            var answer = Label("A：" + text, 17, Ink, wrap: true);
+            answer.AddThemeConstantOverride("line_spacing", 3);
+            body.AddChild(answer);
+            items.Add((question, answer));
+            question.Pressed += () =>
+            {
+                Expand(answer.Visible ? -1 : index);
+                if (answer.Visible)
+                    Callable.From(() =>
+                    {
+                        if (answer.IsVisibleInTree()) scroll.EnsureControlVisible(answer);
+                    }).CallDeferred();
+            };
+        }
+        layout.AddChild(Label(ReviewHelp.Note, 15, Muted, wrap: true));
+        // Keep keyboard focus in the dialog while background analysis continues.
+        var controls = new[] { close }.Concat(items.Select(item => item.Button)).ToArray();
+        for (var i = 0; i < controls.Length; i++)
+        {
+            var control = controls[i];
+            control.FocusPrevious = control.FocusNeighborTop = control.GetPathTo(controls[(i + controls.Length - 1) % controls.Length]);
+            control.FocusNext = control.FocusNeighborBottom = control.GetPathTo(controls[(i + 1) % controls.Length]);
+            control.FocusNeighborLeft = control.FocusNeighborRight = control.GetPathTo(control);
+        }
+        opener.Pressed += () =>
+        {
+            Expand(0);
+            Resize();
+            shade.Show();
+            scroll.ScrollVertical = 0;
+            close.GrabFocus();
+        };
+        return shade;
     }
 
     public void Tick()
@@ -559,7 +679,10 @@ internal sealed class ReviewView : IDisposable
         if (canOpen && f4 && !_previousF4)
             Toggle();
         if (_overlay.Visible && escape && !_previousEscape)
-            _overlay.Hide();
+        {
+            if (_help.Visible) _help.Hide();
+            else _overlay.Hide();
+        }
         _previousF4 = f4;
         _previousEscape = escape;
         CompletePending();
@@ -817,6 +940,7 @@ internal sealed class ReviewView : IDisposable
         _points = Array.Empty<Position>();
         _pointIndex = -1;
         UpdatePointButtons();
+        ClearComparison();
         _details.Text = "点曲线或左侧一条记录查看。";
         _itemsHeader.Text = tab == Tab.Curve ? "楼层操作" : "逐手跌幅";
         if (_report is not { } report)
@@ -849,10 +973,17 @@ internal sealed class ReviewView : IDisposable
         _chart.QueueRedraw();
     }
 
-    private void RefreshReviewList(bool scopeChanged = false)
+    private void RefreshReviewList(bool orderChanged = false)
     {
+        if (orderChanged)
+        {
+            _positionId = null;
+            FillReviewList();
+            _items.GetVScrollBar().Value = 0;
+            return;
+        }
         var scroll = CaptureListScroll();
-        FillReviewList(revealSelection: false, keepHiddenSelection: !scopeChanged);
+        FillReviewList(revealSelection: false, keepHiddenSelection: false);
         RestoreListScroll(scroll);
     }
 
@@ -861,14 +992,24 @@ internal sealed class ReviewView : IDisposable
         _items.Clear();
         _targets.Clear();
         var allCategories = _scope.Count == ScopeOptions.Length;
-        var rows = _points.Where(point => point.ReviewLabel.Length > 0 &&
-            (allCategories || _scope.Contains(point.ReviewCategory)));
-        var ranked = _sort.Selected == 1;
-        if (ranked)
-            rows = rows.Where(point => point.Change.HasValue).OrderBy(point => point.Change);
-        foreach (var point in rows)
-            AddItem($"第 {point.Floor} 层 · {point.ReviewLabel}" +
-                (ranked ? $"  ·  {Delta(point.Change!.Value)}" : ""), point.Id);
+        var order = (ReviewOrder)_sort.Selected;
+        _itemsHeader.Text = order switch
+        {
+            ReviewOrder.Change => "胜率变化",
+            ReviewOrder.Loss => "选择损失",
+            _ => "楼层操作",
+        };
+        var rows = _points.Where(point => allCategories || _scope.Contains(point.ReviewCategory));
+        foreach (var point in Position.OrderChoices(rows, order))
+        {
+            var metric = order switch
+            {
+                ReviewOrder.Change => "  ·  " + Delta(point.Change!.Value),
+                ReviewOrder.Loss => "  ·  " + LossText(point, point.ChoiceLoss!.Value),
+                _ => "",
+            };
+            AddItem($"第 {point.Floor} 层 · {point.ReviewLabel}" + metric, point.Id);
+        }
         if (!revealSelection && _positionId is { } selection &&
             (keepHiddenSelection || _targets.Contains(selection)) &&
             _points.FirstOrDefault(point => point.Id == selection) is { } selected)
@@ -878,11 +1019,12 @@ internal sealed class ReviewView : IDisposable
         }
         if (_targets.Count == 0)
         {
-            _details.Text = (allCategories, ranked) switch
+            ClearComparison();
+            _details.Text = order switch
             {
-                (true, true) => "没有可比较的胜率变化。",
-                (true, false) => "这局没有录到可显示的操作。",
-                (false, true) => "当前范围没有可比较的胜率变化。",
+                ReviewOrder.Loss => "当前范围暂无可排行的选择。仅列出预计胜率能明确比较且有选择损失的操作。",
+                ReviewOrder.Change => "当前范围没有可比较的胜率变化。",
+                _ when allCategories => "这局没有录到可显示的操作。",
                 _ => "当前范围没有节点。",
             };
             _positionId = null;
@@ -955,6 +1097,8 @@ internal sealed class ReviewView : IDisposable
 
     private void StepPoint(int direction)
     {
+        if (_help.Visible)
+            return;
         var next = _pointIndex + direction;
         if (next >= 0 && next < _points.Count)
             SelectPosition(_points[next], userSelected: true, revealSelection: true);
@@ -976,6 +1120,9 @@ internal sealed class ReviewView : IDisposable
     {
         if (userSelected && _reportTask is not null && _reviewedRun == _analysisRun?.Path && _pendingAnalysis is null)
             _worker.Prefer(pos.Floor, pos.ReviewSource.Length > 0 ? pos.ReviewSource : pos.Id);
+        if (_positionId != pos.Id)
+            _detailScroll.ScrollVertical = 0;
+        ClearComparison();
         _positionId = pos.Id;
         _pointIndex = -1;
         for (var i = 0; i < _points.Count; i++)
@@ -998,12 +1145,86 @@ internal sealed class ReviewView : IDisposable
             _items.DeselectAll();
         if (_tab == Tab.Curve)
         {
-            _details.Text = string.Join("\n", ReviewDetails(pos));
+            if (pos.IsChoice && pos.ChoiceResults.Count > 0)
+                ShowComparison(pos);
+            else
+                _details.Text = string.Join("\n", ReviewDetails(pos));
             _chart.QueueRedraw();
             return;
         }
         _details.Text = string.Join("\n", CombatDetails(pos));
         _chart.QueueRedraw();
+    }
+
+    private void ClearComparison()
+    {
+        _comparison.Visible = false;
+        _details.TooltipText = "";
+        _details.MouseFilter = Control.MouseFilterEnum.Ignore;
+        foreach (var child in _comparison.GetChildren())
+        {
+            _comparison.RemoveChild(child);
+            child.QueueFree();
+        }
+    }
+
+    private void ShowComparison(Position pos)
+    {
+        _comparison.Visible = true;
+        _details.Text = $"第 {pos.Floor} 层 · {pos.Stage}";
+        if (pos.Effects.Count > 0)
+        {
+            _details.TooltipText = string.Join("、", pos.Effects);
+            _details.MouseFilter = Control.MouseFilterEnum.Pass;
+        }
+        _comparison.AddChild(Label(ComparisonSummary(pos), 17, Mark, wrap: true));
+        if (pos.GoldBefore is { } start && pos.GoldAfter is { } end)
+            _comparison.AddChild(Label($"金币  {start} → {end}", 15, Muted, wrap: true));
+        if (pos.ReplayStatus.Length > 0)
+            _comparison.AddChild(Label(pos.ReplayStatus, 15, Muted, wrap: true));
+
+        void Divider() => _comparison.AddChild(new ColorRect {
+            Color = Line, CustomMinimumSize = new Vector2(0, 1),
+            MouseFilter = Control.MouseFilterEnum.Ignore
+        });
+        Divider();
+        var header = Row(_comparison, 5);
+        void Cell(HBoxContainer row, string text, int width, Color color, int size = 16, bool right = false)
+        {
+            var label = Label(text, size, color, wrap: true);
+            if (width == 0)
+                label.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            else
+                label.CustomMinimumSize = new Vector2(width, 0);
+            if (right)
+                label.HorizontalAlignment = HorizontalAlignment.Right;
+            row.AddChild(label);
+        }
+        Cell(header, "选项与结果", 0, Muted, 15);
+        Cell(header, "胜率", 74, Muted, 15, true);
+        Cell(header, "较实选预期", 82, Muted, 15, true);
+        Divider();
+        foreach (var entry in ComparisonRows(pos))
+        {
+            Node parent = _comparison;
+            if (entry.Actual)
+            {
+                var background = new PanelContainer();
+                background.AddThemeStyleboxOverride("panel", Box(new Color("282e38"), Line, 0, 0));
+                _comparison.AddChild(background);
+                parent = background;
+            }
+            var line = Row(parent, 5);
+            var color = entry.Played ? Mark : Ink;
+            Cell(line, entry.Role, 78, entry.Actual ? new Color("c7d7e5") : entry.Played ? Mark : Muted, 15);
+            Cell(line, entry.Label, 0, color);
+            Cell(line, WinRate(entry.Win), 74, color, right: true);
+            Cell(line, entry.Delta, 82, color, right: true);
+        }
+        Divider();
+        var samples = pos.ChoiceResults[0].ReplaySamples;
+        var note = samples > 0 ? $"每项模拟 {samples} 次  ·  " : "";
+        _comparison.AddChild(Label(note + "差值单位为百分点", 15, Muted, wrap: true));
     }
 
     private static IEnumerable<string> CombatDetails(Position pos)
@@ -1042,7 +1263,17 @@ internal sealed class ReviewView : IDisposable
         yield return $"胜率  {Percent(pos.Pwin)} → {Percent(pos.ActionAfterPwin)}";
     }
 
-    private static string Delta(double change) => $"{change * 100:+0.0;-0.0;0.0} 个百分点";
+    private static string Delta(double change) => Math.Abs(change) is > 0 and < 0.0001
+        ? (change > 0 ? "上升" : "下降") + "不足 0.01 个百分点"
+        : $"{change * 100:+0.00;-0.00;0.00} 个百分点";
+
+    private static string LossText(Position pos, double loss)
+    {
+        var text = loss is > 0 and < 0.0001 ? "不足 0.01 个百分点" : $"{loss * 100:0.00} 个百分点";
+        return pos.Comparison == "conservative" ? text + "（保守）" : text;
+    }
+
+    private static string WinRate(double? value) => value is { } win ? $"{win * 100:0.00}%" : "—";
 
     private static IEnumerable<string> ReviewDetails(Position pos)
     {
@@ -1065,65 +1296,58 @@ internal sealed class ReviewView : IDisposable
             yield return $"当时的预计通关率  {Percent(pos.Pwin)}";
             yield break;
         }
-        var routePending = pos.ReviewKind == "route" && !pos.Pwin.HasValue;
-        if (routePending)
-            yield return $"选路前预计通关率  {Percent(pos.ReviewBefore)}  ·  暂无独立路线估值";
-        else
-            yield return $"预计通关率  {Percent(pos.ReviewBefore)} → {Percent(pos.Pwin)}" +
-                (pos.Change is { } movement ? $"  ·  {Delta(movement)}" : "");
+        yield return WinMovement(pos);
         if (pos.GoldBefore is { } goldBefore && pos.GoldAfter is { } goldAfter)
-            yield return $"金币  {goldBefore} → {goldAfter}";
+            yield return (pos.ReviewKind == "shop" ? "本次购物金币  " : "金币  ") + $"{goldBefore} → {goldAfter}";
         if (pos.ReviewKind == "shop")
             yield return pos.ShopPurchases.Count == 0 ? "本次没有记录到成交。" : "本次成交  " + string.Join("、", pos.ShopPurchases);
         if (pos.Effects.Count > 0)
-            yield return "实际效果  " + string.Join("、", pos.Effects);
+            yield return "实际结果  " + string.Join("、", pos.Effects);
         if (pos.ReplayStatus.Length > 0)
             yield return "备选说明  " + pos.ReplayStatus;
-        if (pos.ChoiceResults.Count == 0)
-            yield break;
-        yield return "";
-        var unscoredCards = pos.ReviewCategory == "card" && !pos.ChoiceResults.Any(option => !option.Played && option.Win.HasValue);
-        yield return routePending ? "可选路线" : unscoredCards ? "卡牌备选" : "AI 推荐";
-        var played = pos.ChoiceResults.FirstOrDefault(option => option.Played)?.Win;
-        foreach (var option in pos.ChoiceResults)
-        {
-            var difference = option.Win - played;
-            var estimate = routePending ? "" : option.Win is { } win ? $"  {Percent(win)}" :
-                option.Prob is { } weight ? $"  ·  推荐权重 {Percent(weight)}  ·  暂无胜率估计" : "  ·  暂无胜率估计";
-            yield return option.Label + estimate +
-                (option.Played ? "  ·  你实选" :
-                 difference.HasValue ? $"  ·  较实选 {Delta(difference.Value)}" : "") +
-                (option.Low.HasValue && option.High.HasValue ? $"  ·  范围 {Percent(option.Low)}–{Percent(option.High)}" : "");
-            foreach (var outcome in OutcomeDetails(option, pos.Effects))
-                yield return "    " + outcome;
-        }
     }
 
-    private static IEnumerable<string> OutcomeDetails(Choice option, List<string> displayedEffects)
+    private static string WinMovement(Position pos)
     {
-        if (option.Outcomes.Count == 0)
-            yield break;
-        var results = new List<List<string>>();
-        foreach (var outcome in option.Outcomes)
+        var label = pos.ReviewKind == "shop" ? "离店胜率变化" : "胜率变化";
+        return $"{label}  {WinRate(pos.ReviewBefore)} → {WinRate(pos.Pwin)}" +
+            (pos.Change is { } change ? $"  ·  {Delta(change)}" : "");
+    }
+
+    private static string ComparisonSummary(Position pos)
+    {
+        var loss = pos.ChoiceLoss is { } gap ? LossText(pos, gap)
+            : pos.Comparison == "uncertain" ? "暂无法确定优劣" : "暂无完整估值";
+        return $"{WinMovement(pos)}\n选择损失  {loss}";
+    }
+
+    private readonly record struct ComparisonRow(string Role, string Label, double? Win, string Delta,
+        bool Played = false, bool Actual = false);
+
+    private static IEnumerable<ComparisonRow> ComparisonRows(Position pos)
+    {
+        var played = pos.ChoiceResults.FirstOrDefault(option => option.Played);
+        string Gap(double? win)
         {
-            var details = new List<string>();
-            if (outcome.Cards.Count > 0)
-                details.Add("后续选牌  " + string.Join("、", outcome.Cards.Select(card => $"「{card}」")));
-            if (!option.Played || !outcome.Effects.SequenceEqual(displayedEffects))
-                details.AddRange(outcome.Effects);
-            results.Add(details);
+            if (win is null || played?.Win is null)
+                return "—";
+            var diff = (win.Value - played.Win.Value) * 100;
+            return Math.Abs(diff) is > 0 and < .01 ? (diff < 0 ? "降幅<0.01" : "涨幅<0.01")
+                : $"{diff:+0.00;-0.00;0.00}";
         }
-        var common = results[0].Where(detail => results.All(result => result.Contains(detail))).ToList();
-        if (common.Count > 0)
-            yield return string.Join("  ·  ", common);
-        if (results.Count > 1)
+
+        if (played != null)
         {
-            var differences = results.Select(result => string.Join("  ·  ", result.Except(common))).Distinct().ToList();
-            if (differences.Any(result => result.Length > 0))
-                yield return "可能结果  " + string.Join(" 或 ", differences.Select(result => result.Length > 0 ? result : "保留现状"));
+            yield return new("实选预期", played.DisplayLabel, played.Win, "—", Played: true);
+            if (pos.ReviewKind == "choice" && pos.Pwin.HasValue &&
+                (!played.Win.HasValue || WinRate(played.Win) != WinRate(pos.Pwin)))
+            {
+                var result = pos.RewardsLabel.Length > 0 ? pos.RewardsLabel : string.Join("、", pos.Effects);
+                yield return new("└实际结果", result.Length > 0 ? result : "本局结算", pos.Pwin, Gap(pos.Pwin), Actual: true);
+            }
         }
-        else if (common.Count == 0 && !option.Played)
-            yield return "保留当前牌组与资源";
+        foreach (var option in pos.ChoiceResults.Where(c => !c.Played).OrderByDescending(c => c.Win))
+            yield return new("备选预期", option.DisplayLabel, option.Win, Gap(option.Win));
     }
 
     private static string? GapBetween(Position before, Position after)
@@ -1359,7 +1583,10 @@ internal sealed class Report
     public List<Position> Decisions { get; set; } = new();
     public List<string> Warnings { get; set; } = new();
     [JsonPropertyName("combat_drops")] public List<Drop> CombatDrops { get; set; } = new();
+
 }
+
+internal enum ReviewOrder { Floor, Change, Loss }
 
 internal sealed class Position
 {
@@ -1371,13 +1598,59 @@ internal sealed class Position
     [JsonPropertyName("review_kind")] public string ReviewKind { get; set; } = "";
     [JsonPropertyName("review_category")] public string ReviewCategory { get; set; } = "";
     [JsonPropertyName("review_before")] public double? ReviewBefore { get; set; }
+    public string Comparison { get; set; } = "";
+    [JsonPropertyName("conservative_loss")] public double? ConservativeLoss { get; set; }
     [JsonPropertyName("replay_status")] public string ReplayStatus { get; set; } = "";
     [JsonPropertyName("shop_purchases")] public List<string> ShopPurchases { get; set; } = new();
     public List<string> Effects { get; set; } = new();
+    [JsonPropertyName("rewards_label")] public string RewardsLabel { get; set; } = "";
     [JsonPropertyName("gold_before")] public int? GoldBefore { get; set; }
     [JsonPropertyName("gold_after")] public int? GoldAfter { get; set; }
     public Battle? Battle { get; set; }
     [JsonIgnore] public double? Change => Pwin - ReviewBefore;
+    [JsonIgnore] public bool IsChoice => ReviewKind is "choice" or "route";
+
+    // Null means the comparison is unavailable. A verified tie or best play has zero loss.
+    [JsonIgnore] public double? ChoiceLoss
+    {
+        get
+        {
+            if (!IsChoice || ReplayStatus.Length != 0 || ChoiceResults.Count < 2 ||
+                ReviewBefore is not (>= 0 and <= 1) || Pwin is not (>= 0 and <= 1))
+                return null;
+            if (ReviewKind == "choice" && (Comparison is not ("stable" or "conservative") || ChoiceResults[0].ReplaySamples <= 0 ||
+                ChoiceResults.Any(option => option.ReplaySamples != ChoiceResults[0].ReplaySamples)))
+                return null;
+            double? played = null;
+            double best = 0;
+            foreach (var option in ChoiceResults)
+            {
+                if (option.Win is not (>= 0 and <= 1))
+                    return null;
+                best = Math.Max(best, option.Win.Value);
+                if (!option.Played)
+                    continue;
+                if (played.HasValue || (ReviewKind == "route" && option.Win != Pwin))
+                    return null;
+                played = option.Win;
+            }
+            if (ReviewKind == "choice" && Comparison == "conservative")
+                return played.HasValue && ChoiceResults.Count >= 3 && ConservativeLoss is > 0 and <= 1 &&
+                    ConservativeLoss.Value <= best - played.Value + 1e-12 ? ConservativeLoss : null;
+            return best - played;
+        }
+    }
+
+    public static IEnumerable<Position> OrderChoices(IEnumerable<Position> points, ReviewOrder order)
+    {
+        var rows = points.Where(point => point.ReviewLabel.Length > 0);
+        return order switch
+        {
+            ReviewOrder.Change => rows.Where(point => point.Change.HasValue).OrderBy(point => point.Change),
+            ReviewOrder.Loss => rows.Where(point => point.ChoiceLoss > 0).OrderByDescending(point => point.ChoiceLoss),
+            _ => rows,
+        };
+    }
     public string Session { get; set; } = "";
     public string Continuity { get; set; } = "";
     public string Model { get; set; } = "";
@@ -1436,16 +1709,10 @@ internal sealed class Choice
     public string Label { get; set; } = "";
     public double? Prob { get; set; }
     public double? Win { get; set; }
-    public double? Low { get; set; }
-    public double? High { get; set; }
     public bool Played { get; set; }
-    public List<ChoiceOutcome> Outcomes { get; set; } = new();
-}
-
-internal sealed class ChoiceOutcome
-{
-    public List<string> Cards { get; set; } = new();
-    public List<string> Effects { get; set; } = new();
+    [JsonPropertyName("replay_samples")] public int ReplaySamples { get; set; }
+    [JsonPropertyName("gold_gain")] public int? GoldGain { get; set; }
+    [JsonIgnore] public string DisplayLabel => GoldGain > 0 ? $"{Label}（+{GoldGain}金）" : Label;
 }
 
 internal sealed class Drop

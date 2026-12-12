@@ -47,12 +47,14 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     errors = []
     rows = {}
     groups = {}
+    route_picks = {}
     progress("正在读取录制画面和决策日志…")
     for folder in sessions:
         entries = review.frame_files(folder)
         files = {entry[1]: entry for entry in entries}
         floors = defaultdict(list)
-        for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors, ledger=ledger, ledger_vocab=vocab):
+        for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors, ledger=ledger,
+                                         ledger_vocab=vocab, route_picks=route_picks):
             check_cancelled()
             rows[row["id"]] = row
             floors[row["floor"]].append(files[row["serial"]])
@@ -77,7 +79,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     backend = review.SpireNetBackend(mod, advisor / "models")
     scans = {key: review.scan_frames(key[1], entries, backend, logs, character, errors,
                                      tracker=f"{key[1].name}:floor:{key[0]}", defer=True, replay=replay,
-                                     ledger=ledger, ledger_vocab=vocab)
+                                     ledger=ledger, ledger_vocab=vocab, route_picks=route_picks)
              for key, entries in groups.items()}
     alternatives = {}
     by_floor = defaultdict(deque)
@@ -129,7 +131,7 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
                 count += 1
                 rows[row["id"]] = row
                 for origin, field, work in jobs:
-                    alternatives[origin] = (row, field, work)
+                    alternatives[origin] = (rows[origin], field, work)
                     by_floor[row["floor"]].append(origin)
         now = monotonic()
         if now - last_update >= 1.0 or source in focus_completed:

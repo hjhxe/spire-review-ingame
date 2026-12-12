@@ -6,7 +6,7 @@ ROOM_LABELS = {
 }
 
 
-def route_choices(frame, picked, schema, vocab):
+def _exits(frame, schema):
     if frame.gvals[schema.G.N_SEATS] != 1:
         return {}
     nodes = frame.table(schema.Table.MAP_NODES)
@@ -18,8 +18,43 @@ def route_choices(frame, picked, schema, vocab):
                 and 0 <= target < len(nodes)
                 and nodes[target, schema.MapNodeCol.STATE] == schema.MapNodeState.REACHABLE):
             exits[index] = target
-    if picked not in exits or len(set(exits.values())) != len(exits) or len(exits) < 2:
+    if len(set(exits.values())) != len(exits) or len(exits) < 2:
         return {}
+    return exits
+
+
+def landing_action(frame, after, s):
+    """Use only the identity of a proven landing, never its outcome for scoring."""
+    exits = _exits(frame, s)
+    if (not exits or frame.kind != s.Kind.MAP or frame.episode_id != after.episode_id
+            or frame.vocab_hash != after.vocab_hash or after.gvals[s.G.N_SEATS] != 1
+            or after.gvals[s.G.ACT_INDEX] != frame.gvals[s.G.ACT_INDEX]
+            or any(after.gvals[k] != frame.gvals[k] + 1 for k in (s.G.TOTAL_FLOOR, s.G.ACT_FLOOR))):
+        return None
+    nodes, landed = frame.table(s.Table.MAP_NODES), after.table(s.Table.MAP_NODES)
+    edges = frame.table(s.Table.MAP_EDGES)
+    c, state = s.MapNodeCol, s.MapNodeState
+    identity = [c.ROW, c.COL, c.POINT_TYPE]
+    if (len(nodes) != len(landed) or nodes[:, identity].tobytes() != landed[:, identity].tobytes()
+            or edges.tobytes() != after.table(s.Table.MAP_EDGES).tobytes()):
+        return None
+    current = [i for i, n in enumerate(nodes) if n[c.STATE] == state.CURRENT]
+    dest = [i for i, n in enumerate(landed) if n[c.STATE] == state.CURRENT]
+    if len(current) != 1 or len(dest) != 1 or landed[current[0], c.STATE] != state.VISITED:
+        return None
+    targets = {i for i, n in enumerate(nodes) if n[c.STATE] == state.REACHABLE}
+    if targets != set(exits.values()) or not any(
+            e[s.MapEdgeCol.FROM_NODE_ROW] == current[0] and e[s.MapEdgeCol.TO_NODE_ROW] == dest[0]
+            for e in edges):
+        return None
+    return next((i for i, target in exits.items() if target == dest[0]), None)
+
+
+def route_choices(frame, picked, schema, vocab):
+    exits = _exits(frame, schema)
+    if picked not in exits:
+        return {}
+    nodes = frame.table(schema.Table.MAP_NODES)
     ordered = sorted(exits, key=lambda index: (nodes[exits[index], schema.MapNodeCol.COL],
                                                nodes[exits[index], schema.MapNodeCol.ROW]))
     directions = {2: ("左路", "右路"), 3: ("左路", "中路", "右路")}.get(len(exits))

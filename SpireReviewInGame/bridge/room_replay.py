@@ -7,18 +7,89 @@ from contextlib import suppress
 import hashlib
 import json
 import os
+from math import log2, sqrt
 from pathlib import Path
 from queue import Empty, Queue
-from statistics import fmean
+from statistics import fmean, stdev
 import struct
 import subprocess
 from threading import Thread
 
 import review
 
-REVISION = 19
-SAMPLES = 3
+REVISION = 22
+SAMPLE_BATCHES = (4, 8, 16, 32)
 ENGINE = review.HERE.parent / "replay-engine"
+
+
+def supported_gain(scores, option, baseline):
+    """Discount a paired advantage for noise. Both halves must agree."""
+    gaps = [a - b for a, b in zip(scores[option], scores[baseline])]
+    n = len(gaps)
+    if min(fmean(gaps[:n//2]), fmean(gaps[n//2:])) <= 0:
+        return 0.0
+    multiplier = 3 + 0.25 * log2(len(scores) - 1)
+    noise = multiplier * stdev(gaps) / sqrt(n)
+    mean = fmean(gaps)
+    return max(0.0, mean - max(0.001, noise))
+
+
+def conservative_loss(scores, picked):
+    """Only after the full budget, when no unique leader could be established."""
+    if (picked not in scores or len(scores) < 3 or
+            any(len(values) != SAMPLE_BATCHES[-1] for values in scores.values())):
+        return None
+    gain = max(supported_gain(scores, i, picked) for i in scores if i != picked)
+    return gain or None
+
+
+def comparison_status(scores, unchanged):
+    """A conservative stopping heuristic, not a calibrated confidence interval."""
+    n = len(next(iter(scores.values())))
+    if unchanged:
+        # All branches reproduced their complete visible trajectories under fresh seeds.
+        return "stable"
+    if n < 8:
+        return "uncertain"
+    leader = max(scores, key=lambda i: fmean(scores[i]))
+    # Check the leader against every rival on the SAME draws. Require both
+    # halves to agree and a wider margin when there are many competitors.
+    return ("stable" if all(supported_gain(scores, leader, other) > 0
+                            for other in scores if other != leader) else "uncertain")
+
+
+def paired_estimates(source, legal, simulate):
+    """Advance one branch per yield, so priority changes and cancellation still work."""
+    scores = {i: [] for i in legal}
+    initial = {}
+    unchanged = True
+    for sample in range(SAMPLE_BATCHES[-1]):
+        seed = int.from_bytes(hashlib.sha256(f"{source}:{sample}".encode()).digest()[:8], "little")
+        for index in legal:
+            result = simulate(index, seed)
+            if result is None:
+                # Dropping a failed draw would bias a branch against rare outcomes.
+                return "failed", {}
+            score, trajectory = result
+            scores[index].append(score)
+            if sample == 0:
+                initial[index] = (score, trajectory)
+            elif (score, trajectory) != initial[index]:
+                unchanged = False
+            yield
+        n = sample + 1
+        if n in SAMPLE_BATCHES:
+            status = comparison_status(scores, unchanged)
+            if status == "stable" or n == SAMPLE_BATCHES[-1]:
+                return status, scores
+
+
+def consistent_gold_gain(deltas, samples):
+    """Annotate a gain only if every completed draw shows the same positive net change."""
+    if not samples or len(deltas) != samples or len(set(deltas)) != 1:
+        return None
+    gain = deltas[0]
+    return gain if gain is not None and gain > 0 else None
 
 
 def archive_for(run):
@@ -204,26 +275,6 @@ def exact_public_match(frame, recorded, schema):
     return frame.payload[schema.GLOBAL_OFFSET:] == recorded.payload[schema.GLOBAL_OFFSET:]
 
 
-def selected_cards(steps, schema, vocab, names):
-    cards, pending = [], []
-    for frame, index in steps:
-        action = frame.table(schema.Table.ACTIONS)[index]
-        verb = action[schema.ActionCol.VERB]
-        if verb == schema.Verb.SELECT_CARD:
-            if pending and frame.gvals[schema.G.SEL_COUNT] == 0:
-                cards.extend(pending)
-                pending.clear()
-            if name := review.card_action_name(frame, action, schema, vocab, names):
-                pending.append(name)
-            continue
-        if verb != schema.Verb.CANCEL:
-            cards.extend(pending)
-        pending.clear()
-        if verb == schema.Verb.PICK_OFFER_CARD and (name := review.card_action_name(frame, action, schema, vocab, names)):
-            cards.append(name)
-    return cards + pending
-
-
 class RoomReplay:
     def __init__(self, run, engine=None, desktop=False):
         self.directory = archive_for(run)
@@ -284,7 +335,7 @@ class RoomReplay:
                 return file, reached[1]
         return None
 
-    def _follow_trace(self, backend, file, prefix, current, trace, keys, steps=None, target=None):
+    def _follow_trace(self, backend, file, prefix, current, trace, keys, target=None):
         s = backend.schema
         returns = review.reward_return_visits(trace, s)
         if target is not None and exact_public_match(current, target, s):
@@ -307,8 +358,6 @@ class RoomReplay:
             if len(matches) != 1:
                 return None
             position, index, frame = matches[0]
-            if steps is not None:
-                steps.append((current, index))
             prefix.append(index)
             current = frame
             if target is not None and exact_public_match(current, target, s):
@@ -316,11 +365,11 @@ class RoomReplay:
         return current, prefix
 
     def choices(self, backend, pending, following, session, serial, expected, folder, entries, logs):
-        from review_nodes import clean_choice
+        from review_nodes import clean_choice, deck_changes
 
-        before, picked, labels, observed, context, _menus, _opener = pending
+        before, picked, labels, observed, context = pending
         s = backend.schema
-        if before.kind == s.Kind.CARD_REWARD:
+        if before.kind in (s.Kind.CARD_REWARD, s.Kind.BUNDLE):
             legal = review.card_reward_options(before, s)
         else:
             verbs = {s.Verb.CHOOSE_OPTION, s.Verb.PICK_OFFER_CARD}
@@ -333,23 +382,20 @@ class RoomReplay:
         if not getattr(before, "relic_digest", None):
             observed["replay_status"] = "缺少本次选择的遗物状态记录，备选未估值"
             return []
-        observed["replay_status"] = "选择前的遗物状态或局面未与录像对齐，备选未估值"
+        observed["replay_status"] = "正在核对选择前的局面"
         location = self._locate(backend, before, observed, folder, entries, logs)
         yield
         if location is None:
+            observed["replay_status"] = "选择前的遗物状态或局面未与录像对齐，备选未估值"
             return []
         file, prefix = location
-        actual_steps = []
         actual = self._reach_recorded_result(backend, file, [*prefix, picked], following,
-                                             folder, entries, logs, observed, serial, actual_steps)
+                                             folder, entries, logs, observed, serial)
         if actual is None:
             observed["replay_status"] = "实选结果与录像不一致"
             return []
         names = review.game_choice_titles(backend.mod.parent.parent)
         vocab = backend.vocab()
-
-        def describe(frame, steps):
-            return review.choice_outcome(observed, frame, s, vocab, names, selected_cards(steps, s, vocab, names))
 
         titles = {}
         for index in legal:
@@ -358,7 +404,7 @@ class RoomReplay:
                 recorded_label = self._label(backend, before, index, names, vocab)
             titles[index] = clean_choice(recorded_label)
         repeats = Counter(titles.values())
-        key = f"{session}:native:{serial}"
+        key = f"{session}:native:{observed['serial']}"
         backend.engine.games[key] = context
         try:
             real_payload = bytes(actual.payload)
@@ -367,42 +413,60 @@ class RoomReplay:
             if played_win is None or real_eval.get("model") != observed["model"]:
                 observed["replay_status"] = "当前模型无法读取重放结果"
                 return []
+            observed["actual_win"] = played_win
+            observed["replay_status"] = "正在比较各项预计胜率"
+            # Only identical peek calls within this frozen decision context can be reused.
+            cache = {}
+            continuations = defaultdict(set)
+
+            gold_deltas = defaultdict(list)
+
+            def record_result(index, frame, nested):
+                seats = frame.table(s.Table.SEATS)
+                if len(seats) == 1 and observed.get("gold") is not None:
+                    gold_deltas[index].append(int(seats[0, s.SeatCol.GOLD]) - observed["gold"])
+                if nested:
+                    changes = deck_changes(observed, review.room_inventory(frame, s, vocab, names))
+                    continuations[index].add("、".join(changes))
+
+            rounds = 0
+
+            def simulate(index, seed):
+                nonlocal rounds
+                if index == legal[0]:
+                    rounds += 1
+                    observed["replay_status"] = f"正在比较预计胜率 · 第 {rounds} 组"
+                return self._score_branch(backend, file, prefix, index, seed, following, key, serial,
+                                          expected, observed["model"], cache, record_result)
+
+            status, scores = yield from paired_estimates(observed["id"], legal, simulate)
+            if status == "uncertain":
+                loss = conservative_loss(scores, picked)
+                if loss is not None:
+                    status = "conservative"
+                    observed["conservative_loss"] = loss
+            observed["comparison"] = status
+            observed["alternatives_blocked"] = not scores
+            observed["replay_status"] = "" if scores else "部分模拟未完成，无法比较预计胜率"
             choices = []
             for index in legal:
                 label = titles[index]
                 if repeats[label] > 1:
                     label = f"{label}（选项 {index + 1}）"
-                if index == picked:
-                    item = dict(label=label, win=played_win, played=True, replay_samples=1)
-                    if outcome := describe(actual, actual_steps):
-                        item["outcomes"] = [outcome]
-                    choices.append(item)
-                    continue
-                scores = []
-                outcomes = []
-                for sample in range(SAMPLES):
-                    seed = int.from_bytes(hashlib.sha256(f"{observed['id']}:{sample}".encode()).digest()[:8], "little")
-                    scored = self._score_branch(backend, file, prefix, index, seed, following, key, serial,
-                                                expected, observed["model"], describe)
-                    if scored is not None:
-                        score, outcome = scored
-                        scores.append(score)
-                        if outcome is not None and outcome not in outcomes:
-                            outcomes.append(outcome)
-                    yield
-                item = dict(label=label, win=fmean(scores) if len(scores) == SAMPLES else None, played=False,
-                            replay_samples=len(scores))
-                if outcomes and len(scores) == SAMPLES:
-                    item["outcomes"] = outcomes
-                choices.append(item)
-            missing = sum(1 for item in choices if item["win"] is None)
-            observed["alternatives_blocked"] = missing > 0
-            observed["replay_status"] = "" if missing == 0 else f"有 {missing} 个备选没跑完房间重放"
-            return sorted(choices, key=lambda item: (item["win"] is not None, item["win"] or 0), reverse=True)
+                values = scores.get(index, [])
+                # Only identical complete trajectories may supply a single concrete follow-up.
+                if len(values) == SAMPLE_BATCHES[0] and len(continuations[index]) == 1:
+                    change = next(iter(continuations[index]))
+                    if change:
+                        label += " · 模拟" + change
+                choices.append(dict(label=label, win=fmean(values) if values else None,
+                                    played=index == picked, replay_samples=len(values),
+                                    gold_gain=consistent_gold_gain(gold_deltas[index], len(values))))
+            return sorted(choices, key=lambda item: item["win"] or 0, reverse=True)
         finally:
             backend.engine.games.pop(key, None)
 
-    def _reach_recorded_result(self, backend, file, prefix, following, folder, entries, logs, observed, serial, steps=None):
+    def _reach_recorded_result(self, backend, file, prefix, following, folder, entries, logs, observed, serial):
         schema = backend.schema
         trace = [entry for entry in self._trace(backend, folder, entries, logs, observed["floor"])
                  if observed["serial"] < entry[0] <= serial]
@@ -414,14 +478,12 @@ class RoomReplay:
             if exact_public_match(frame, following, schema):
                 return frame
             if keys and keys[-1][0] == public_key(following, schema) and next(trace_positions(frame, keys, schema), None) is not None:
-                reached = self._follow_trace(backend, file, prefix, frame, trace, keys, steps)
+                reached = self._follow_trace(backend, file, prefix, frame, trace, keys)
                 if reached is not None and exact_public_match(reached[0], following, schema):
                     return reached[0]
                 return None
             if frame.n_actions != 1 or int(frame.gvals[schema.G.TOTAL_FLOOR]) != int(following.gvals[schema.G.TOTAL_FLOOR]):
                 return None
-            if steps is not None:
-                steps.append((frame, 0))
             prefix.append(0)
         return None
 
@@ -437,11 +499,11 @@ class RoomReplay:
             return {"HEAL": "睡觉", "SMITH": "升级卡牌"}.get(name, review.asset_name(name))
         return review.branch_label(frame, index, s, vocab, names)
 
-    def _score_branch(self, backend, file, prefix, index, seed, reference, key, serial, expected, model, describe):
+    def _score_branch(self, backend, file, prefix, index, seed, reference, key, serial, expected, model, cache, record_result=None):
         s = backend.schema
         nested = {s.Kind.CARD_SELECT, s.Kind.CONFIRM, s.Kind.CARD_REWARD, s.Kind.BUNDLE}
         actions = [*prefix, index]
-        steps = []
+        trajectory = []
         for _ in range(12):
             frame = self._native(backend, file, actions, fork=len(prefix), seed=seed)
             if frame is None:
@@ -450,15 +512,26 @@ class RoomReplay:
                     (not frame.gvals[s.G.IN_COMBAT] and not getattr(frame, "relic_digest", None))):
                 return None
             payload = bytes(frame.payload)
-            result = backend.evaluate(backend.decode(payload), payload, key, serial, actions[-1], True, expected)
+            # HOST_US is the duration of encoding the observation. Ignore ONLY
+            # this transport field for reuse, never edit the payload sent to Advisor.
+            timing = int(s.H.HOST_US) * 4
+            digest = hashlib.sha256(payload[:timing] + payload[timing + 4:]).digest()
+            identity = (actions[-1], digest, getattr(frame, "relic_digest", None))
+            trajectory.append(identity)
+            result = cache.get(identity)
+            if result is None:
+                result = backend.evaluate(backend.decode(payload), payload, key, serial, actions[-1], True, expected)
+                if len(cache) < 128:
+                    cache[identity] = result
             if result.get("model") != model:
                 return None
             if frame.kind not in nested:
+                if record_result is not None:
+                    record_result(index, frame, len(trajectory) > 1)
                 score = review.probability(result.get("pwin"))
-                return (score, describe(frame, steps)) if score is not None else None
+                return (score, trajectory) if score is not None else None
             decision = next((option["row"] for option in result.get("actions", ()) if not option.get("banned")), None)
             if not isinstance(decision, int) or not 0 <= decision < frame.n_actions:
                 return None
-            steps.append((frame, decision))
             actions.append(decision)
         return None

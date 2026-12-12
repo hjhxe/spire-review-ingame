@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <Compile Include="source/ReviewMod.cs" />
+    <Compile Include="source/ReviewHelp.cs" />
     <Compile Include="source/ReplayCheckpointRecorder.cs" />
     <Compile Include="source/RewardActionRecorder.cs" />
     <Compile Include="source/RelicEvidence.cs" />

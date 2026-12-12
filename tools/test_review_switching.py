@@ -15,8 +15,8 @@ worker = source[source.index("internal sealed class ReviewWorker"):source.index(
 models = source[source.index("internal sealed class RunIndex"):]
 view = source[source.index("    private RunChoice? SelectedRun"):source.index("    private void Display(Report report")]
 view = view.replace("ReviewWorker.ReadSaved", "FakeWorker.ReadSaved")
-details = source[source.index("    private static IEnumerable<string> CombatDetails("):source.index("    private static string Delta(")]
-details += "\n".join(line for line in source.splitlines() if "private static string Percent(" in line or "private static string Number(" in line)
+details = source[source.index("    private static IEnumerable<string> CombatDetails("):source.index("    private static string? GapBetween(")]
+details += source[source.index("    private static string Percent("):source.index("    private static Font CreateFont(")]
 
 harness = r'''
 using System;
@@ -166,6 +166,7 @@ class Program {
 }
 class DetailTests {
     public static void Run() {
+        CheckChoiceLoss();
         var pos = new Position { Hp = 45, MaxHp = 80, Chosen = "实选牌", Pwin = .35, ActionAfterPwin = .38,
             Context = new HandContext { Block = 12, Energy = 0, Buffs = new() { "虚弱 1" },
                 Hand = new() { "打击" }, Potions = new() { "火焰药水" }, Enemies = new() {
@@ -187,21 +188,121 @@ class DetailTests {
         text = string.Join("\n", CombatDetails(pos));
         ViewTests.Check(text.Contains("敌人状态未记录") && text.Contains("药水  未记录"), "missing combat data never claims empty inventory");
     }
+
+    static void CheckChoiceLoss() {
+        static Position ChoicePoint(string label, double before, double actual, double? other) => new() {
+            ReviewKind = "choice", ReviewLabel = label, ReviewBefore = before, Pwin = actual,
+            Comparison = "stable",
+            ChoiceResults = new() { new() { Label = label, Win = actual, Played = true, ReplaySamples = 4 },
+                                     new() { Label = "备选", Win = other, ReplaySamples = 4 } }
+        };
+        var rest = ChoicePoint("休息", .6609, .6329, .3112);
+        var card = ChoicePoint("双重打击", .8277, .8305, .8455);
+        var skip = ChoicePoint("跳过", .7666, .6933, .7486);
+        var route = ChoicePoint("右路", .70, .67, .70);
+        route.ReviewKind = "route";
+        var tie = ChoicePoint("并列", .7, .6, .6);
+        var incomplete = ChoicePoint("部分估值", .82, .75, .79);
+        incomplete.ChoiceResults.Add(new Choice { Label = "未完成" });
+        var fight = ChoicePoint("战斗", .85, .4, .8);
+        fight.ReviewKind = "fight";
+        var shopExit = ChoicePoint("离开商店", .6, .4, .8);
+        shopExit.ReviewKind = "shop";
+        var rows = new[] { rest, card, skip, tie, incomplete, fight, route, shopExit };
+        ViewTests.Check(rest.Change < 0 && rest.ChoiceLoss == 0 && tie.ChoiceLoss == 0,
+            "best and tied choices have zero loss even after a drop");
+        ViewTests.Check(card.Change > 0 && Math.Abs(card.ChoiceLoss!.Value - .015) < 1e-9,
+            "a rising curve can still miss a better option");
+        ViewTests.Check(incomplete.ChoiceLoss is null && fight.ChoiceLoss is null && shopExit.ChoiceLoss is null,
+            "partial estimates, fights and shop summaries are unranked");
+        ViewTests.Check(Position.OrderChoices(rows, ReviewOrder.Loss).SequenceEqual(new[] { skip, route, card }),
+            "rank only positive gaps, in descending order, including routes");
+        ViewTests.Check(Position.OrderChoices(rows, ReviewOrder.Change).First() == fight &&
+            Position.OrderChoices(rows, ReviewOrder.Floor).SequenceEqual(rows),
+            "change sorting and timeline retain non-choice points");
+        var broken = ChoicePoint("实选不唯一", .6, .5, .7);
+        broken.ChoiceResults[1].Played = true;
+        ViewTests.Check(broken.ChoiceLoss is null, "duplicate actual choices have no loss estimate");
+        broken.ChoiceResults.ForEach(option => option.Played = false);
+        ViewTests.Check(broken.ChoiceLoss is null, "missing actual choice has no loss estimate");
+        var random = JsonSerializer.Deserialize<Position>("""
+            {"review_kind":"choice","review_label":"给他共生病毒","review_before":0.85296666,
+             "pwin":0.80806762,"comparison":"stable","effects":["获得遗物「双截棍」","获得遗物「小血瓶」"],
+             "choice_results":[{"label":"给他100金币","win":0.792882,"replay_samples":64},
+               {"label":"给他共生病毒","played":true,"win":0.828217,"replay_samples":64},
+               {"label":"给他能力药水","win":0.810266,"replay_samples":64}]}
+            """, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        var display = ComparisonRows(random).ToList();
+        ViewTests.Check(ComparisonSummary(random) == "胜率变化  85.30% → 80.81%  ·  -4.49 个百分点\n选择损失  0.00 个百分点",
+            "actual before and after rates share one line, loss starts a new line");
+        var reward = ChoicePoint("跳过", .7332, .5905, .7825);
+        reward.ChoiceResults[1].Label = "光束射线+";
+        reward.ChoiceResults[1].GoldGain = 15;
+        ViewTests.Check(ComparisonRows(reward).Select(item => item.Label).SequenceEqual(
+            new[] {"跳过", "光束射线+（+15金）"}), "only a gold-earning alternative is annotated");
+        reward.ChoiceResults[0].GoldGain = 15;
+        ViewTests.Check(ComparisonRows(reward).First().Label == "跳过（+15金）",
+            "gold annotations apply to played choices as well");
+        shopExit.GoldBefore = 514;
+        shopExit.GoldAfter = 225;
+        ViewTests.Check(ReviewDetails(shopExit).Contains("本次购物金币  514 → 225"),
+            "shop summary describes whole-visit gold");
+        ViewTests.Check(random.ChoiceLoss == 0 && ComparisonSummary(random).Contains("-4.49 个百分点") &&
+            ComparisonSummary(random).Contains("选择损失  0.00 个百分点"),
+            "lower realized win rate leaves the best expected choice at zero loss");
+        ViewTests.Check(display.Count == 4 && display[0].Played && display[0].Win == .828217 &&
+            display[1].Actual && display[1].Win == random.Pwin && display[1].Label.Contains("双截棍") &&
+            display[1].Delta == "-2.01", "played expectation first and recorded outcome directly beneath");
+        ViewTests.Check(display[2].Label == "给他能力药水" && display[2].Delta == "-1.80" &&
+            display[3].Delta == "-3.53", "alternatives sorted by expected value with common baseline");
+        ViewTests.Check(ComparisonRows(skip).Count() == 2 && ComparisonRows(route).Count() == 2,
+            "identical results and routes have no extra outcome row");
+        ViewTests.Check(!ComparisonSummary(skip).Contains("估计") && !ComparisonSummary(random).Contains("最高"),
+            "no redundant verdict after choice loss");
+        card.Pwin = .99;
+        ViewTests.Check(Math.Abs(card.ChoiceLoss!.Value - .015) < 1e-9 && ComparisonRows(card).ElementAt(1).Actual,
+            "a lucky outcome never reduces the loss");
+        card.Comparison = "uncertain";
+        ViewTests.Check(card.ChoiceLoss is null && !Position.OrderChoices(new[] {card}, ReviewOrder.Loss).Any()
+            && ComparisonSummary(card).Contains("暂无法确定优劣"), "no ranking for ambiguous comparisons");
+        var conservative = JsonSerializer.Deserialize<Position>("""
+            {"review_kind":"choice","review_label":"A","review_before":0.87,"pwin":0.84,
+             "comparison":"conservative","conservative_loss":0.0335,
+             "choice_results":[{"label":"A","played":true,"win":0.84,"replay_samples":32},
+               {"label":"B","win":0.875,"replay_samples":32},
+               {"label":"C","win":0.874,"replay_samples":32}]}
+            """, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        ViewTests.Check(ComparisonSummary(conservative).Contains("3.35 个百分点（保守）") &&
+            Position.OrderChoices(new[]{route, conservative, skip}, ReviewOrder.Loss)
+                .SequenceEqual(new[]{skip, conservative, route}), "rank and show discounted loss only");
+        conservative.ConservativeLoss = .04;
+        ViewTests.Check(conservative.ChoiceLoss is null, "discounted loss cannot exceed observed gap");
+        conservative.ConservativeLoss = null;
+        ViewTests.Check(conservative.ChoiceLoss is null, "no fallback to mean for missing discount");
+        random.ChoiceResults[0].ReplaySamples--;
+        ViewTests.Check(random.ChoiceLoss is null, "mismatched sample counts are unrankable");
+        random.ChoiceResults[0].ReplaySamples++;
+        random.ReplayStatus = "未完成";
+        ViewTests.Check(random.ChoiceLoss is null, "failed simulations cannot enter ranking");
+        route.Pwin = .99;
+        ViewTests.Check(route.ChoiceLoss is null, "route must use the constrained route result");
+    }
 __DETAILS__
 }
 __WORKER__
 __MODELS__
 '''.replace("__VIEW__", view).replace("__DETAILS__", details).replace("__WORKER__", worker).replace("__MODELS__", models)
 
-with tempfile.TemporaryDirectory(prefix="spire-switch-test-") as folder:
-    root = Path(folder)
-    (root / "Test.csproj").write_text('''<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
-        <OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework><Nullable>enable</Nullable>
-        <NoWarn>CS0649;CS4014</NoWarn></PropertyGroup></Project>''')
-    (root / "Program.cs").write_text(harness, encoding="utf-8")
-    (root / "bridge").mkdir()
-    (root / "bridge/python.path").write_text(sys.executable)
-    (root / "bridge/bridge.py").write_text('''
+def main():
+    with tempfile.TemporaryDirectory(prefix="spire-switch-test-") as folder:
+        root = Path(folder)
+        (root / "Test.csproj").write_text('''<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+            <OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework><Nullable>enable</Nullable>
+            <NoWarn>CS0649;CS4014</NoWarn></PropertyGroup></Project>''')
+        (root / "Program.cs").write_text(harness, encoding="utf-8")
+        (root / "bridge").mkdir()
+        (root / "bridge/python.path").write_text(sys.executable)
+        (root / "bridge/bridge.py").write_text('''
 import argparse, json, time
 from pathlib import Path
 p = argparse.ArgumentParser()
@@ -219,5 +320,9 @@ if a.run == 'A':
     Path('cleaned').touch()
 Path(a.output).write_text(json.dumps({'title': a.run}))
 ''', encoding="utf-8")
-    subprocess.run([sys.argv[1], "run", "--project", str(root / "Test.csproj"),
-                    "-p:UseSharedCompilation=false", "--", str(root)], check=True)
+        subprocess.run([sys.argv[1], "run", "--project", str(root / "Test.csproj"),
+                        "-p:UseSharedCompilation=false", "--", str(root)], check=True)
+
+
+if __name__ == "__main__":
+    main()

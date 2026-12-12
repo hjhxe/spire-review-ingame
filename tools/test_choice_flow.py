@@ -20,7 +20,7 @@ sys.path.insert(0, str(mod / "server"))
 from spire import schema as s
 
 
-KINDS = {"REST": s.Kind.REST, "SHOP": s.Kind.SHOP, "EVENT": s.Kind.EVENT,
+KINDS = {"BUNDLE": s.Kind.BUNDLE, "REST": s.Kind.REST, "SHOP": s.Kind.SHOP, "EVENT": s.Kind.EVENT,
          "CARDSELECT": s.Kind.CARD_SELECT, "CONFIRM": s.Kind.CONFIRM,
          "MAP": s.Kind.MAP, "REWARD": s.Kind.REWARD, "CARDREWARD": s.Kind.CARD_REWARD}
 
@@ -53,7 +53,7 @@ def flows(records, previews=()):
     return resolve_choices(records, s, lambda a, pick, b: review.branch_waits(a, pick, b, Backend()), previews)
 
 
-def scan(records, *, inference=True, deferred=False):
+def scan(records, *, inference=True, deferred=False, route_picks=None):
     scheduled = []
 
     def score(backend, pending, following, session, serial, *args):
@@ -69,12 +69,81 @@ def scan(records, *, inference=True, deferred=False):
           patch.object(review, "iter_choice_scores", side_effect=score)):
         rows = []
         jobs = []
-        for row, work in review.scan_frames(Path('test-session'), [1], backend, {}, 'FOOL', errors, defer=deferred):
+        for row, work in review.scan_frames(Path('test-session'), [1], backend, {}, 'FOOL', errors,
+                                            defer=deferred, route_picks=route_picks):
             rows.append(row)
-            jobs.extend((row, field, job) for _, field, job in work)
+            jobs.extend((next(r for r in rows if r["id"] == origin), field, job) for origin, field, job in work)
         for row, field, job in jobs:
             row[field] = review.finish_scores(job)
     return rows, scheduled, errors
+
+
+class RouteTests(unittest.TestCase):
+    def branch(self, chosen=-1, end=2):
+        start = record(1, "MAP", "map", "TRAVEL", floor=9)
+        finish = record(end, "EVENT", "room", "PROCEED", floor=10)
+        for index, rec in enumerate((start, finish)):
+            f = rec[3]
+            f.step_id = 7  # A missing action need not increment the decision counter.
+            f.gvals[s.G.ACT_FLOOR] = 9 + index
+            f.tables = {t: f.table(t) for t in (s.Table.ACTIONS, s.Table.MAP_NODES, s.Table.MAP_EDGES)}
+            f.table = lambda t, old=f.table, tables=f.tables: tables[t] if t in tables else old(t)
+            nodes = np.zeros((3, s.N_COLS[s.Table.MAP_NODES]), dtype="<i4")
+            nodes[:, s.MapNodeCol.ROW] = [8, 9, 9]
+            nodes[:, s.MapNodeCol.COL] = [1, 0, 1]
+            st = s.MapNodeState
+            nodes[:, s.MapNodeCol.STATE] = ([st.CURRENT, st.REACHABLE, st.REACHABLE] if not index
+                                           else [st.VISITED, st.NORMAL, st.CURRENT])
+            f.tables[s.Table.MAP_NODES] = nodes
+            f.tables[s.Table.MAP_EDGES] = np.array([[0, 1], [0, 2]], dtype="<i4")
+        f = start[3]
+        actions = np.repeat(f.table(s.Table.ACTIONS), 2, axis=0)
+        actions[:, s.ActionCol.SRC_TABLE] = s.Table.MAP_NODES
+        actions[:, s.ActionCol.SRC_ROW] = [1, 2]
+        f.tables[s.Table.ACTIONS] = actions
+        f.n_actions = 2
+        return [(*start[:4], {"chosen": chosen}, chosen), finish]
+
+    def test_landing_survives_floor_split_without_future_room_data(self):
+        records = self.branch()
+        picks = {}
+        for subset in [records, records[:1]]:
+            rows, _, _ = scan(subset, inference=False, route_picks=picks)
+            self.assertEqual([o["label"] for o in rows[0]["route_options"] if o["played"]], ["右路"])
+            self.assertTrue(rows[0]["route_confirmed_by_landing"])
+        self.assertEqual(picks, {("test-session", 1): 1})
+        rows, _, _ = scan(records[:1], inference=False, route_picks={("another-session", 1): 1})
+        self.assertNotIn("route_options", rows[0])
+
+    def test_existing_log_is_not_overridden(self):
+        rows, _, _ = scan(self.branch(chosen=0), inference=False)
+        self.assertTrue(rows[0]["route_options"][0]["played"])
+        self.assertNotIn("route_confirmed_by_landing", rows[0])
+
+    def test_require_adjacent_unique_reachable_landing_on_same_map(self):
+        for problem in ("gap", "episode", "preview", "act", "layout", "edges", "disconnected", "ambiguous", "duplicate"):
+            with self.subTest(problem=problem):
+                records = self.branch(end=3 if problem == "gap" else 2)
+                start, end = [r[3] for r in records]
+                if problem == "episode":
+                    end.episode_id += 1
+                if problem == "preview":
+                    end.gvals[s.G.TOTAL_FLOOR] = 9
+                if problem == "act":
+                    end.gvals[s.G.ACT_INDEX] += 1
+                if problem == "layout":
+                    end.table(s.Table.MAP_NODES)[1, s.MapNodeCol.COL] += 1
+                if problem == "edges":
+                    end.table(s.Table.MAP_EDGES)[0, s.MapEdgeCol.TO_NODE_ROW] = 2
+                if problem == "disconnected":
+                    for f in [start, end]:
+                        f.table(s.Table.MAP_EDGES)[1, s.MapEdgeCol.FROM_NODE_ROW] = 1
+                if problem == "ambiguous":
+                    end.table(s.Table.MAP_NODES)[1, s.MapNodeCol.STATE] = s.MapNodeState.CURRENT
+                if problem == "duplicate":
+                    start.table(s.Table.ACTIONS)[0, s.ActionCol.SRC_ROW] = 2
+                rows, _, _ = scan(records, inference=False)
+                self.assertNotIn("route_options", rows[0])
 
 
 class ChoiceFlowTests(unittest.TestCase):
@@ -88,7 +157,7 @@ class ChoiceFlowTests(unittest.TestCase):
                 choices = [p for p in points if p.get('review_kind') == 'choice']
                 self.assertEqual([p['review_source'] for p in choices], ['test-session:3'])
                 self.assertEqual(rows[0]['choice_status'], 'cancelled')
-                self.assertEqual(rows[2]['choice_source'], '')
+                self.assertNotIn('estimates', rows[0])
                 self.assertEqual(jobs, [(3, 4)] if inference else [])
                 self.assertEqual(errors, [])
 
@@ -178,6 +247,20 @@ class ChoiceFlowTests(unittest.TestCase):
             records = [record(1, 'REST', 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL'),
                        record(3, 'REST', 'root', 'PROCEED', **change)]
             self.assertEqual(flows(records)[1].status, 'incomplete')
+
+    def test_visible_bundle_and_parent_keep_separate_jobs_at_same_result(self):
+        records = [record(1, 'EVENT', 'trade'), record(2, 'BUNDLE', 'visible-packs'),
+                   record(3, 'EVENT', 'settled', 'PROCEED')]
+        for deferred in (True, False):
+            rows, jobs, errors = scan(records, deferred=deferred)
+            self.assertEqual(errors, [])
+            self.assertEqual(jobs, [(1, 3), (2, 3)])
+            self.assertIn("estimates", rows[0])
+            self.assertIn("estimates", rows[1])
+            self.assertIsNot(rows[0]["estimates"], rows[1]["estimates"])
+            points, _ = timeline(rows, [])
+            self.assertEqual([p["review_source"] for p in points if p.get("review_kind") == "choice"],
+                             ["test-session:1", "test-session:2"])
 
     def test_missing_result_is_visible_and_not_scored(self):
         records = [record(1, 'REST', 'root'), record(2, 'CARDSELECT', 'menu', 'CANCEL')]
