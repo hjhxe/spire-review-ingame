@@ -51,4 +51,5 @@ def compile_tool(output, files, tests=False):
                         "-resource:" + str(HERE / "probe.py") + ",probe.py",
                         "-resource:" + str(HERE / "Window.xaml") + ",Window.xaml",
                         "-win32manifest:" + str(HERE / "app.manifest"),
+                        str(ROOT / "source/AdvisorModelPaths.cs"),
                         *map(str, sorted(HERE.glob("*.cs")))], check=True)

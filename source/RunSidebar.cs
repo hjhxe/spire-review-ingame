@@ -172,18 +172,30 @@ internal sealed partial class ReviewView
         popup.Hide();
         popup.Clear();
         _roleKeys.Clear();
-        _roleIcons.Clear();
         popup.AddCheckItem("全部角色", 0);
         foreach (var key in _index.Characters.Keys.Concat(_index.Runs.Select(r => r.Character))
                      .Concat(_filters.Characters).Distinct())
         {
             _roleKeys.Add(key);
             popup.AddCheckItem(CharacterTitle(key), _roleKeys.Count);
-            if (CharacterIcon(key) is not { } icon) continue;
-            _roleIcons[key] = icon;
-            popup.SetItemIcon(_roleKeys.Count, icon);
-            popup.SetItemIconMaxWidth(_roleKeys.Count, 22);
         }
+        RefreshRoleIcons();
+    }
+
+    private void RefreshRoleIcons()
+    {
+        var popup = _roleMenu.GetPopup();
+        _roleIcons.Clear();
+        for (int i = 0; i < _roleKeys.Count; i++)
+        {
+            var key = _roleKeys[i];
+            var icon = CharacterIcon(key);
+            if (!GodotObject.IsInstanceValid(icon)) icon = null;
+            if (icon != null) _roleIcons[key] = icon;
+            popup.SetItemIcon(i + 1, icon);
+            popup.SetItemIconMaxWidth(i + 1, 22);
+        }
+        _roleMenu.QueueRedraw();
     }
 
     private string CharacterTitle(string key) =>
@@ -234,7 +246,8 @@ internal sealed partial class ReviewView
         else
         {
             var roles = _filters.Characters;
-            if (roles.Count == 1 && _roleIcons.TryGetValue(roles.First(), out var icon))
+            if (roles.Count == 1 && _roleIcons.TryGetValue(roles.First(), out var icon) &&
+                GodotObject.IsInstanceValid(icon))
                 button.DrawTextureRect(icon, new Rect2(5, y-11, 22, 22), false);
             else
             {
@@ -295,6 +308,9 @@ internal sealed partial class ReviewView
 
     private void DrawRunPage(int anchor)
     {
+        // Leaving practice can dispose game textures while the review UI stays alive.
+        if (_roleIcons.Values.Any(icon => !GodotObject.IsInstanceValid(icon)))
+            RefreshRoleIcons();
         var count = _visibleRuns.Count;
         _pageSize = RunPageSize;
         _pageStart = Math.Clamp(anchor, 0, Math.Max(0, count - 1)) / _pageSize * _pageSize;
@@ -337,7 +353,7 @@ internal sealed partial class ReviewView
         row.OffsetRight = -7;
         var icon = new CenterContainer { CustomMinimumSize = new Vector2(24, 24) };
         row.AddChild(icon);
-        if (_roleIcons.TryGetValue(run.Character, out var portrait))
+        if (_roleIcons.TryGetValue(run.Character, out var portrait) && GodotObject.IsInstanceValid(portrait))
             Artwork(icon, portrait, 24, 24);
         else
             icon.Draw += () => icon.DrawString(_font, new Vector2(0, icon.Size.Y / 2 + 6), "◇",

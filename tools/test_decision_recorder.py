@@ -21,8 +21,23 @@ using SpireReviewInGame;
 using var listener = new TcpListener(IPAddress.Loopback, 0);
 listener.Start();
 string root = Environment.CurrentDirectory;
-File.WriteAllText("test.pt", "weights");
-using (var observer = new DecisionRecorder(root, root))
+var mod = Path.Combine(root, "mods", "SpireAdvisor");
+var custom = Path.Combine(root, "独立 模型");
+var paths = AdvisorModelPaths.Capture(mod, Path.GetRelativePath(root, custom));
+var launch = new ProcessStartInfo { WorkingDirectory = mod };
+AdvisorModelPaths.Apply(launch);
+if (launch.Environment["SPIRE_REVIEW_GAME"] != root ||
+    !JsonSerializer.Deserialize<string[]>(launch.Environment["SPIRE_REVIEW_MODEL_DIRS"]!)!.SequenceEqual(paths))
+    throw new Exception("child process paths differ from recorder");
+if (!paths.SequenceEqual(new[] {custom, Path.Combine(mod, "models"), Path.Combine(root, "mods", "models"),
+        Path.Combine(root, "models")})) throw new Exception("unexpected search paths");
+foreach (var dir in paths) Directory.CreateDirectory(dir);
+File.WriteAllText(Path.Combine(paths[3], "test.pt"), "weights");
+File.WriteAllText(Path.Combine(paths[0], "identical.pt"), "same");
+File.WriteAllText(Path.Combine(paths[2], "identical.pt"), "same");
+File.WriteAllText(Path.Combine(paths[0], "conflict.pt"), "first");
+File.WriteAllText(Path.Combine(paths[1], "conflict.pt"), "different");
+using (var observer = new DecisionRecorder(root, paths))
 using (var client = new AdvisorClient("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port))
 using (var peer = listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult())
 {
@@ -54,9 +69,9 @@ using (var peer = listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds
         if (PracticeSandbox.IsIsolated && (string?)req.Header["game"] != "practice-test-1")
             throw new Exception("practice gate did not rewrite session");
     }
-    void Finish(long id)
+    void Finish(long id, string model = "test.pt")
     {
-        Send(JsonSerializer.Serialize(new { ok=true, id, model_file="test.pt", pwin=0.35 }));
+        Send(JsonSerializer.Serialize(new { ok=true, id, model_file=model, pwin=0.35 }));
         JsonObject? reply = null;
         if (!SpinWait.SpinUntil(() => (reply=client.TakeReply(out _)) != null, 3000)
             || (long?)reply!["id"] != id)
@@ -92,16 +107,27 @@ using (var peer = listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds
     Post(16, "sample-2");
     Receive();
     Finish(16);
+    Post(17, "duplicates");
+    Receive();
+    Finish(17, "identical.pt");
+    Post(18, "duplicates");
+    Receive();
+    Finish(18, "conflict.pt");
 }
 var logs=Directory.GetFiles("decision-results", "*.jsonl");
-if (logs.Length != 2) throw new Exception("unexpected logs: " + string.Join(", ", logs));
+if (logs.Length != 3) throw new Exception("unexpected logs: " + string.Join(", ", logs));
+var duplicates = File.ReadAllLines("decision-results/duplicates.jsonl").Select(s => JsonNode.Parse(s)!).ToArray();
+if (duplicates.Length != 2 || duplicates[1]["weights"] != null ||
+    (string?)duplicates[0]["weights"] != Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("same"))))
+    throw new Exception("ambiguous weight attribution");
+Console.WriteLine("PASS: game fallback, identical copies and conflicting duplicate names");
 var resumed=JsonNode.Parse(File.ReadAllLines("decision-results/sample-2.jsonl").Single())!;
 if ((long?)resumed["serial"] != 16) throw new Exception("recording did not resume");
 var line=File.ReadAllLines("decision-results/sample-1.jsonl").Single();
 var saved=JsonNode.Parse(line)!;
 if ((int)saved["serial"]! != 10 || (double)saved["result"]!["pwin"]! != 0.7 ||
     saved["result"]!["actions"]!.AsArray().Count != 4 ||
-    (string)saved["weights"]! != Convert.ToHexString(SHA256.HashData(File.ReadAllBytes("test.pt"))) ||
+    (string)saved["weights"]! != Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(paths[3], "test.pt")))) ||
     (string)saved["sha"]! != Convert.ToHexString(SHA256.HashData(Enumerable.Repeat((byte)10,256).ToArray())))
     throw new Exception(line);
 Console.WriteLine("PASS: public request/reply hooks, crossed replies, background flush, full result and digests");
@@ -122,7 +148,9 @@ namespace SpireReviewInGame {
         static AdvisorHandoffState _state = AdvisorHandoffState.Live;
         static string _practiceGame = "practice-test-1", _targetBodySha = "";
         static int _lastAction=1, _lastStepId=2, _prefixCount=2, _lastSubmittedPrevAction;
-        static long _submittedSerial;
+        static long _submittedSerial, _lastNonPeekSerial;
+        interface IHistory { bool Record(long serial, byte[]? frame, int step, int action); }
+        static IHistory? _history;
         static Stopwatch? _submittedWatch;
         const int T0ConfirmTimeoutMs = 8000;
         static void DisableLocked(string reason, string detail) => _state = AdvisorHandoffState.Disabled;
@@ -165,6 +193,7 @@ def main():
     <ImplicitUsings>enable</ImplicitUsings><OutputType>Exe</OutputType></PropertyGroup>
   <ItemGroup>
     <Compile Include="{root}/source/DecisionRecorder.cs" />
+    <Compile Include="{root}/source/AdvisorModelPaths.cs" />
     <Reference Include="SpireAdvisor" HintPath="{game}/mods/SpireAdvisor/SpireAdvisor.dll" />
     <Reference Include="0Harmony" HintPath="{game}/data_sts2_windows_x86_64/0Harmony.dll" />
   </ItemGroup></Project>""", encoding="utf8")

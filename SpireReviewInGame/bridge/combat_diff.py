@@ -444,6 +444,7 @@ def analyze_combat_turns(
         baseline,
         attempt=attempt,
         frames_root=frames_root,
+        require_l3_match=False,
     )
     if not gate["ok"]:
         return {
@@ -464,9 +465,12 @@ def analyze_combat_turns(
 def compare_verified_turns(
     save_path, recorded_actions, client, engine, baseline, base_ms, *,
     event_actions=None, event_choice_keys=None, disabled_melted=None, on_turn_done=None, check_cancelled=None,
+    replies=None,
 ):
     """Each simulated turn inherits the player's history, never the whole-fight AI history."""
-    turn_contexts = combat_replay.build_turn_contexts(engine, baseline.get("stepFrames") or [])
+    steps = baseline.get("stepFrames") or []
+    turn_contexts = combat_replay.build_turn_contexts(engine, steps)
+    turn_engine = replies.turns(engine, steps) if replies is not None else None
     player_frames = combat_replay.player_frame_index(baseline.get("stepFrames"))
     turn_snaps_raw = baseline.get("turnStartSnapshots") or {}
     turns = sorted(int(k) for k in turn_snaps_raw.keys())
@@ -499,7 +503,7 @@ def compare_verified_turns(
         res, dt_ms = client.run_takeover(
             save_path,
             recorded_actions,
-            engine,
+            turn_engine(t) if turn_engine is not None else engine,
             from_turn=t,
             max_turns=1,
             event_actions=event_actions,

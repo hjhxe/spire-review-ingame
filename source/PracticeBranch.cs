@@ -1843,6 +1843,7 @@ internal static class PracticeBranch
 
         var layer = new CanvasLayer { Layer = 95 };
         host.AddChild(layer);
+        layer.AddToGroup(PracticeSandbox.ReviewInputGroup);
 
         var margin = new MarginContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         margin.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.TopWide);
@@ -1897,6 +1898,7 @@ internal static class PracticeBranch
 
         var layer = new CanvasLayer { Layer = 130 };
         host.AddChild(layer);
+        layer.AddToGroup(PracticeSandbox.ReviewInputGroup);
 
         var backdrop = new ColorRect
         {

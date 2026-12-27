@@ -372,7 +372,7 @@ public static class CombatCheckpointReplay
             return matched;
         });
 
-        var spec = new EpisodeSpec { Characters = Array.Empty<string>(), SavedRunJson = File.ReadAllText(savePath) };
+        var spec = EpisodeSpec.ForReviewCheckpoint(File.ReadAllText(savePath));
         var options = new EpisodeOptions
         {
             AutoSingle = false,
@@ -709,7 +709,7 @@ public static class CombatCheckpointReplay
             return chosen;
         });
 
-        var spec = new EpisodeSpec { Characters = Array.Empty<string>(), SavedRunJson = File.ReadAllText(savePath) };
+        var spec = EpisodeSpec.ForReviewCheckpoint(File.ReadAllText(savePath));
         var options = new EpisodeOptions
         {
             AutoSingle = false,

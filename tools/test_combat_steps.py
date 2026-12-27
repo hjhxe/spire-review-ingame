@@ -60,7 +60,12 @@ class AlignmentTests(unittest.TestCase):
         with patch.object(cs.combat_replay, "verify_frame_digests", return_value=proof):
             self.validate()
             proof["trigger_resets"] = 0
-            with self.assertRaisesRegex(ValueError, "缺少实战局面校验"):
+            self.validate()
+            proof["mismatched"] = [dict(seq=2, serial=9)]
+            with patch.object(cs.combat_diagnostics, "record") as note:
+                self.validate()
+                note.assert_called_once()
+            with patch.object(cs.combat_replay, "verify_frame_digests", side_effect=OSError):
                 self.validate()
 
     def test_many_to_one_and_last_shared_group(self):
@@ -96,7 +101,7 @@ class AlignmentTests(unittest.TestCase):
         args = (groups[key], frames, self.actions, row, files)
         opts = dict(anchors={key: row}, steps=self.steps, spans=spans, decoder=self.decoder)
         cs._verify_group(*args, **opts)
-        self.assertEqual(cs._peek_steps(self.actions, frames, spans, {key: row}, files, groups), {3})
+        self.assertEqual(cs._peek_steps(self.actions, frames, spans, {key: row}, groups, self.steps), {3})
         frames[3].n_actions = 2
         with self.assertRaisesRegex(ValueError, "唯一"):
             cs._verify_group(*args, **opts)
@@ -108,10 +113,9 @@ class AlignmentTests(unittest.TestCase):
         frames, spans = self.validate()
         key = ("sample", 8)
         anchors = {key: dict(automatic=True)}
-        files = {key: NS(read_bytes=lambda: frames[2].payload)}
-        self.assertEqual(cs._peek_steps(self.actions, frames, spans, anchors, files, {}), {2})
+        self.assertEqual(cs._peek_steps(self.actions, frames, spans, anchors, {}, self.steps), {2})
         spans[0] = range(2)
-        self.assertEqual(cs._peek_steps(self.actions, frames, spans, anchors, files, {}), set())
+        self.assertEqual(cs._peek_steps(self.actions, frames, spans, anchors, {}, self.steps), set())
 
     def test_last_burst_counter_lag_requires_matching_relic_evidence(self):
         frames, spans = self.validate()
@@ -173,14 +177,14 @@ class AlignmentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.validate()
 
-    def test_checked_context_is_host_offset_and_no_partial_commit(self):
+    def test_inference_uses_host_offset_and_rejects_the_wrong_model(self):
         frames, spans = self.validate()
         first = dict(id="sample:9", serial=9, chosen="a", automatic=False, model="m", _chosen_index=0)
         backend = NS(engine=None, evaluate=lambda *args: {"model":"different"})
         with patch.object(cs.combat_replay, "install_context", return_value=0) as install:
             with self.assertRaisesRegex(ValueError, "模型"):
-                cs._expand(first, [1,2], self.attempt, frames, self.steps, spans, {4:"right"}, backend,
-                           self.decoder, None, "unit", lambda:None)
+                cs._infer_step(first["id"], 3, 9, "m", spans[2][-1], frames, self.steps, {4: "right"},
+                               backend, self.decoder, None, "unit")
             self.assertEqual(install.call_args.args[-1], "right")
         self.assertNotIn("combat_seq", first)
 

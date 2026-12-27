@@ -30,6 +30,7 @@ class PostCombatTests(unittest.TestCase):
         self.ai = dict(combatWon=True, combatFinished=True, finalSnapshot=dict(hp=12),
                        turns=[dict(turn=1, actions=[dict(row=9)])], modelSteps=1, rewardFrame=self.reward)
         self.schema = SimpleNamespace(Kind=SimpleNamespace(REWARD=4), Table=SimpleNamespace(SEATS=1),
+                                      H=SimpleNamespace(HOST_US=14),
                                       G=SimpleNamespace(IN_COMBAT=0, TOTAL_FLOOR=1),
                                       SeatCol=SimpleNamespace(HP=0))
         self.frame = SimpleNamespace(kind=4, gvals=[0, 2], table=Mock(side_effect=[{(0, 0): 15}, {(0, 0): 12}]))
@@ -38,12 +39,60 @@ class PostCombatTests(unittest.TestCase):
             "spire.proto": SimpleNamespace(parse_frame=lambda raw, verify_hashes: self.frame)
         }))
         self.build = self.enterContext(patch.object(post.combat_replay, "build_turn_contexts",
-            side_effect=lambda engine, frames, capture_steps: {1: frames[0]["action"]}))
+            side_effect=lambda engine, frames, capture_steps: {len(frames) - 1: frames[-2]["action"]}))
         self.enterContext(patch.object(post.combat_replay, "install_context", side_effect=lambda e, g, c: c))
         self.cleanup = self.enterContext(patch.object(post.combat_replay, "cleanup_context"))
 
-    def compare(self):
-        return post.compare(self.run, 2, self.attempt, None, self.player, self.ai, self.observed)
+    def compare(self, journal=None):
+        return post.compare(self.run, 2, self.attempt, journal, self.player, self.ai, self.observed)
+
+    def matching_fight(self):
+        def encoded(raw):
+            return base64.b64encode(raw[:56] + b"time" + raw[60:]).decode()
+
+        second = bytes(64) + b"last hand"
+        reward = bytes(64) + b"reward"
+        self.observed.infer(frame_bytes=second)
+        self.player.update(stepFrames=[dict(action=8, turn=1, frame=encoded(self.opening)),
+                                       dict(action=9, turn=2, frame=encoded(second))],
+                           resolvedHostActions=[8, 9], rewardFrame=encoded(reward))
+        self.ai.update(modelSteps=2, finalSnapshot=dict(hp=15), rewardFrame=base64.b64encode(reward).decode(),
+                       turns=[dict(turn=1, actions=[dict(row=8)]), dict(turn=2, actions=[dict(row=9)])])
+        self.frame.table.side_effect = None
+        self.frame.table.return_value = {(0, 0): 15}
+        self.engine.infer.reset_mock()
+
+    def test_identical_inputs_except_encoding_time_use_one_validated_estimate(self):
+        self.matching_fight()
+        self.assertEqual(self.compare(journal=[]), dict(player=.65, ai=.65, victory=False, attempt="A"))
+        self.assertEqual(self.frame.table.call_count, 2)
+        self.engine.infer.assert_called_once()
+        self.build.assert_called_once()
+        self.cleanup.assert_called_once()
+
+    def test_history_reward_and_legacy_keep_independent_estimates(self):
+        self.matching_fight()
+        for target, change, journal in [
+                (self.player["stepFrames"][0], dict(turn=2), []),
+                (self.ai["turns"][0]["actions"][0], dict(row=7), []),
+                (self.player["stepFrames"][0], dict(frame=None), []),
+                (self.player["stepFrames"][0], dict(frame="!"), []),
+                (self.player["stepFrames"][0], dict(frame=base64.b64encode(b"x" + self.opening[1:]).decode()), []),
+                (self.player["stepFrames"][1], dict(frame=base64.b64encode(bytes(64) + b"new hand").decode()), []),
+                (self.ai, dict(rewardFrame=base64.b64encode(bytes(64) + b"other").decode()), []),
+                (self.player, dict(stepFrames=self.player["stepFrames"][:1], resolvedHostActions=[8]), []),
+                (self.ai, {}, None)]:
+            with self.subTest(change=change), patch.dict(target, change):
+                self.engine.infer.side_effect = [dict(self.engine.infer.return_value, pwin=q) for q in (.65, .54)]
+                result = self.compare(journal)
+                self.assertEqual((result["player"], result["ai"]), (.65, .54))
+
+    def test_identical_inputs_cannot_hide_failed_ai_settlement_checks(self):
+        self.matching_fight()
+        for change in (dict(combatFinished=False), dict(combatWon=False),
+                       dict(finalSnapshot=dict(hp=12)), dict(rewardFrame=None)):
+            with self.subTest(change=change), patch.dict(self.ai, change), self.assertRaises(ValueError):
+                self.compare(journal=[])
 
     def test_estimates_use_independent_histories_and_first_reward(self):
         self.assertEqual(self.compare(), dict(player=.65, ai=.65, victory=False, attempt="A"))

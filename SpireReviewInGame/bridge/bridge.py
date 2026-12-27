@@ -13,6 +13,7 @@ import shutil
 import sys
 from time import monotonic, sleep
 
+import advisor_models
 import recording_source as recordings
 
 
@@ -77,6 +78,17 @@ import review
 import room_replay
 import saved_reports
 
+# Keep the frozen analyzer byte-for-byte intact. This entry point also runs as
+# __mp_main__ in Windows floor workers with the selected analyzer on sys.path.
+if review.HERE.name == "legacy_0143":
+    review.SpireNetBackend = advisor_models.SpireNetBackend
+
+
+def _old_custom_report(run, saved):
+    # Earlier hosts rejected every custom checkpoint, even if the report had
+    # recorded estimates and the current room replay revision.
+    return run.get("is_custom_game") is True and saved is not None and saved.get("is_custom_game") is not True
+
 
 def run_list():
     index = recordings.Index(review.OUTPUT)
@@ -101,6 +113,8 @@ def run_list():
             source = index.identify(path, record)
             captured = bool(source.engine)
             unsupported = combat_actions.unsupported_run_reason(record)
+            available = captured and room_replay.available(record) and not unsupported
+            refresh = available and source.engine == recordings.CURRENT and _old_custom_report(record, source.saved)
             outcome = "abandoned" if record.get("was_abandoned") else "won" if record.get("win") else "lost"
             runs.append({
                 "path": str(path),
@@ -112,8 +126,8 @@ def run_list():
                 "captured": captured,
                 "analysis_engine": source.engine,
                 "saved_bucket": source.bucket,
-                "saved_format": source.format,
-                "replay_available": captured and room_replay.available(record) and not unsupported,
+                "saved_format": 0 if refresh else source.format,
+                "replay_available": available,
                 "unsupported_reason": unsupported or ("" if captured else recordings.UNKNOWN),
             })
         except (OSError, ValueError, TypeError, RecursionError):
@@ -131,8 +145,10 @@ def analyze_run(args, progress):
             raise AnalysisCancelled()
 
     check_cancelled()
+    run = {}
     if args.run.is_file():
-        unsupported = combat_actions.unsupported_run_reason(review.read_json(args.run))
+        run = review.read_json(args.run)
+        unsupported = combat_actions.unsupported_run_reason(run)
         if unsupported:
             raise RuntimeError(unsupported)
     source = getattr(args, "source", None)
@@ -148,10 +164,13 @@ def analyze_run(args, progress):
     if previous:
         previous = dict(previous, from_cache=True)
     old_weights = not legacy and previous is not None and previous.get("cache_format") == 23
+    old_custom = not legacy and _old_custom_report(run, previous)
     needs_replay = (not legacy and previous is not None and args.progressive
-                    and (old_weights or previous.get("room_replay_revision") != room_replay.REVISION)
-                    and room_replay.available(review.read_json(args.run)))
+                    and (old_weights or old_custom or previous.get("room_replay_revision") != room_replay.REVISION)
+                    and room_replay.available(run))
     deep = getattr(args, "deep", None)
+    if deep and old_custom:
+        raise RuntimeError("请先重新分析这局自定义对局，再分析全部选牌。")
     if deep and old_weights:
         raise RuntimeError("请先重新分析本局，取得单张手牌的推荐权重，再分析全部选牌。")
     if previous is not None and not args.refresh and not needs_replay and not deep:
@@ -231,8 +250,16 @@ def analyze_run(args, progress):
         raise RuntimeError("房间重放失败，已保留原分析。")
     if previous is not None:
         # A temporary replay failure must not overwrite a more complete saved timeline.
-        verified = {row["id"] for row in previous["decisions"] if row.get("reconstructed")}
-        if verified.difference(row["id"] for row in data["decisions"] if row.get("reconstructed")):
+        # A previously reconstructed input may now have an exact, reusable live result.
+        def identity(row):
+            if not legacy and row.get("combat_attempt") and row.get("combat_seq"):
+                return row["combat_attempt"], row["combat_seq"]
+            return row["id"]
+
+        verified = {identity(row) for row in previous["decisions"] if row.get("reconstructed")}
+        available = {identity(row) for row in data["decisions"] if row.get("reconstructed")
+                     or (not legacy and row.get("combat_seq") and row.get("pwin") is not None)}
+        if verified.difference(available):
             raise RuntimeError("本次未能验证全部补算步骤，已保留先前保存的报告。")
     try:
         if output_path() == destination:
@@ -329,19 +356,11 @@ def _load_combat_context(run_path: Path, floor: int, *, recording=None):
 
 
 def _resolve_model_ckpt(run: dict) -> tuple[Path, str, str]:
-    models_dir = review.ADVISOR / "models"
-    ckpts = sorted(models_dir.glob("*.pt"))
-    if not ckpts:
-        raise RuntimeError(f"找不到 SpireNet 模型文件：{models_dir}")
-    player = (run.get("players") or [{}])[0]
-    role = review.char_key(player.get("character")).lower()
-    if not role:
-        raise RuntimeError("无法识别对局角色，禁止使用错误职业模型进行战斗复盘。")
-    ckpt = next((p for p in ckpts if role in p.name.lower()), None)
-    if ckpt is None:
-        raise RuntimeError(f"缺少角色 {role.upper()} 对应的 SpireNet 模型权重（目录：{models_dir}）。")
-    model_hash = combat_diff.file_sha256(ckpt)[:16]
-    return ckpt, ckpt.stem, model_hash
+    role = review.char_key((run.get("players") or [{}])[0].get("character"))
+    models = advisor_models.discover(review.search_game(), review.ADVISOR / "models")
+    ckpt = advisor_models.choose(models, role)
+    # A full digest also separates caches written before selection was pinned.
+    return ckpt, ckpt.stem, combat_diff.file_sha256(ckpt)
 
 
 def _extract_disabled_melted(save_path: Path, attempt: dict) -> list[dict]:
@@ -419,23 +438,12 @@ def _extract_disabled_melted(save_path: Path, attempt: dict) -> list[dict]:
     return []
 
 
-def _load_advisor_engine(mod_dir: Path, ckpt: Path):
-    import sys
-    advisor_mod = review.search_game()
-    if advisor_mod is not None:
-        advisor_server = advisor_mod / "server"
-        if advisor_server.is_dir() and str(advisor_server) not in sys.path:
-            sys.path.insert(0, str(advisor_server))
-    from infer import AdvisorEngine
-    models_dir = review.ADVISOR / "models"
-    vocab_dir = _resolve_vocab_dir(mod_dir, room_replay.ENGINE, prefer_advisor=True)
-    return AdvisorEngine(
-        ckpt=ckpt,
-        vocab_dir=vocab_dir,
-        device="cpu",
-        auto_switch_models=True,
-        models_dir=models_dir,
-    )
+def _load_advisor_engine(mod_dir: Path, ckpt: Path, expected_hash=None):
+    vocab = _resolve_vocab_dir(mod_dir, room_replay.ENGINE, prefer_advisor=True)
+    engine = advisor_models.load(ckpt, vocab)
+    if expected_hash and advisor_models.weight_hash(engine.model.ckpt_path) != expected_hash:
+        raise RuntimeError("战斗模型加载期间权重已更改，请重新分析。")
+    return engine
 
 
 def _create_combat_client(args, dotnet: Path, host_dll: Path, game_dir: Path, vocab_dir: Path):
@@ -586,7 +594,7 @@ class BaselineError(RuntimeError):
 
 
 class CombatSession:
-    """One run, serial requests. Only the model, host and verified player replays persist."""
+    """One run, serial requests. Keep verified replays and paired AI replies local to this worker."""
 
     # Serialized snapshots include all step frames. Bound growth even on long modded runs.
     BASELINE_LIMIT = 64 * 1024 * 1024
@@ -651,11 +659,12 @@ class CombatSession:
         return identity
 
     @staticmethod
-    def _cached(identity):
+    def _cached(identity, model_name):
         entry = combat_diff.load_cached(identity)
         result = entry.get("result") if entry else None
         if (not isinstance(result, dict) or result.get("ok") is not True
                 or result.get("floor") != identity["floor"] or result.get("mode") != identity["mode"]
+                or result.get("model") != model_name or result.get("modelHash") != identity["modelHash"]
                 or not isinstance(result.get("turns"), list)):
             return None
         if identity["mode"] == "takeover":
@@ -670,7 +679,7 @@ class CombatSession:
 
     def cached_fights(self, floors):
         """One pass over the run, journal, combat log and weights. Never simulate a cache miss."""
-        recording, _ = self._inputs()
+        recording, model_name = self._inputs()
         hits = []
         for floor in dict.fromkeys(floors):
             self.check_cancelled()
@@ -681,42 +690,53 @@ class CombatSession:
                 # Leave this floor queued for the regular path, which reports the exact error.
                 continue
             for start in (1, 0):
-                result = self._cached(self._identity(common, start))
+                result = self._cached(self._identity(common, start), model_name)
                 if result is not None:
                     hits.append(result)
         return hits
 
     def _verified_baseline(self, fight_key, attempt, save, options, refresh):
         key = (fight_key, json.dumps(options, sort_keys=True))
-        raw = self.baselines.pop(key, None)
+        raw, replies = self.baselines.pop(key, (None, None))
         if raw is not None:
-            self.baseline_bytes -= len(raw)
+            self.baseline_bytes -= len(raw) + (replies.size if replies else 0)
         if raw is None or refresh:
-            baseline, ms = self.client.run_baseline(save, attempt["actions"], capture_frames=True, **options)
-            raw = None
+            if self.legacy:
+                baseline, ms = self.client.run_baseline(save, attempt["actions"], capture_frames=True, **options)
+            else:
+                import combat_baseline
+                baseline, ms = combat_baseline.run(self.client, save, attempt, refresh=refresh, **options)
+            raw = replies = None
         else:
             # Keep callers from mutating the saved copy. Recheck the original evidence on every use.
             baseline, ms = json.loads(raw), 0.0
         self.check_cancelled()
         gate = combat_replay.verify_baseline(baseline, attempt=attempt,
-                                             frames_root=review.ADVISOR / "frames", require_l3_match=True)
+                                             frames_root=review.ADVISOR / "frames", require_l3_match=bool(self.legacy))
         if not gate["ok"]:
             raise BaselineError(f"玩家基线校验失败：{gate['error']}")
         if raw is None:
             raw = json.dumps(baseline, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(raw) <= self.BASELINE_LIMIT:
-            while self.baseline_bytes + len(raw) > self.BASELINE_LIMIT:
-                self.baseline_bytes -= len(self.baselines.popitem(last=False)[1])
-            self.baselines[key] = raw
-            self.baseline_bytes += len(raw)
-        return baseline, ms
+        return baseline, ms, key, raw, replies
+
+    def _remember(self, key, raw, replies):
+        if len(raw) > self.BASELINE_LIMIT:
+            return
+        if replies and (not replies.size or len(raw) + replies.size > self.BASELINE_LIMIT):
+            replies = None
+        size = len(raw) + (replies.size if replies else 0)
+        while self.baseline_bytes + size > self.BASELINE_LIMIT:
+            old, paired = self.baselines.popitem(last=False)[1]
+            self.baseline_bytes -= len(old) + (paired.size if paired else 0)
+        self.baselines[key] = raw, replies
+        self.baseline_bytes += size
 
     def analyze(self, floor, start, progress, *, limit=0, refresh=False):
         recording, model_name = self._inputs()
         attempt, save, common, fight_key = self._fight(recording, floor)
         identity = self._identity(common, start, limit)
         if not refresh:
-            cached = self._cached(identity)
+            cached = self._cached(identity, model_name)
             if cached is not None:
                 progress("已读取本地战斗缓存…")
                 return cached
@@ -724,16 +744,25 @@ class CombatSession:
         self.check_cancelled()
         if self.engine is None:
             progress("正在加载模型与战斗存档…")
-            self.engine = self.api._load_advisor_engine(self.mod, self.resources[1])
+            self.engine = self.api._load_advisor_engine(self.mod, self.resources[1], self.resources[2])
         options = dict(event_choice_keys=self.api._extract_event_choice_keys(recording[0], floor),
                        disabled_melted=self.api._extract_disabled_melted(save, attempt))
         self.check_cancelled()
         if self.client is None:
             self.client = self.api._create_combat_client(self.args, *self.resources[3])
         progress(f"正在校验第 {floor} 层玩家基线…")
-        baseline, ms = self._verified_baseline(fight_key, attempt, save, options, refresh)
+        baseline, ms, key, raw, pending = self._verified_baseline(fight_key, attempt, save, options, refresh)
         self.check_cancelled()
+        replies = None
+        if not self.legacy and not refresh and not limit and start in (0, 1) and len(raw) < self.BASELINE_LIMIT:
+            import combat_inference
+            if pending and pending.mode != identity["mode"] and pending.model == model_name:
+                replies, pending = pending, None
+            else:
+                replies = pending = combat_inference.Replies(identity["mode"], model_name, self.BASELINE_LIMIT - len(raw))
         if start == 0:
+            if replies is not None:
+                options["replies"] = replies
             payload = combat_diff.compare_verified_turns(
                 save, attempt["actions"], self.client, self.engine, baseline, ms, **options,
                 on_turn_done=lambda tr, done, total: progress(f"逐回合对比 {done}/{total} · 第 {tr['turn']} 回合…"),
@@ -750,11 +779,15 @@ class CombatSession:
                 if initial is None:
                     raise RuntimeError(f"缺少第 {start} 回合推理上下文，无法执行中途接管。")
             progress(f"正在由模型从第 {start} 回合接管战斗…")
-            observed = post_combat.Observations(self.engine, model_name) if "postCombat" in identity else None
+            engine = self.engine
+            if replies is not None:
+                engine = replies.takeover(self.engine, attempt=attempt, steps=baseline.get("stepFrames"),
+                                          model_hash=identity["modelHash"])
+            observed = post_combat.Observations(engine, model_name) if "postCombat" in identity else None
             if not self.legacy:
                 options["player_frames"] = combat_replay.player_frame_index(baseline.get("stepFrames"))
             result, elapsed = self.client.run_takeover(
-                save, attempt["actions"], observed or self.engine, from_turn=start, max_turns=limit, **options,
+                save, attempt["actions"], observed or engine, from_turn=start, max_turns=limit, **options,
                 initial_context=initial,
                 on_heartbeat=lambda hb: progress(f"模型接管中 · 第 {hb.get('turn', '?')} 回合 ({hb.get('step', 0)} 步)…"),
                 check_cancelled=self.check_cancelled,
@@ -779,10 +812,14 @@ class CombatSession:
                 except Exception as exc:
                     # A missing reward observation must not discard the verified replay itself.
                     payload["postCombat"] = {"error": str(exc) or type(exc).__name__}
+                if not payload["modelEnded"] or not post_combat.reusable(payload["postCombat"]):
+                    pending = None
         self.api._localize_combat_turns(payload["turns"], self.api._load_game_names(), baseline.get("turnStartSnapshots"))
-        payload.update(mode=identity["mode"], floor=floor, model=model_name, fromCache=False)
+        payload.update(mode=identity["mode"], floor=floor, model=model_name,
+                       modelHash=identity["modelHash"], fromCache=False)
         self.check_cancelled()
         combat_diff.save_cached(identity, payload, status="completed")
+        self._remember(key, raw, pending)
         return payload
 
 
@@ -837,6 +874,9 @@ def main(parser, args):
     if args.task in ("combat-takeover", "combat-diff") and args.source and args.source.engine == recordings.LEGACY:
         # Use the frozen checkpoint and frame rules as well as its replay client.
         import bridge as combat_engine
+        # Frozen replay/cache rules, shared Advisor model boundary.
+        combat_engine._resolve_model_ckpt = _resolve_model_ckpt
+        combat_engine._load_advisor_engine = _load_advisor_engine
     if args.task == "analyze":
         if not args.run:
             parser.error("analyze requires --run")

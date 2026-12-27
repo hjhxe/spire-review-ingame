@@ -13,9 +13,9 @@ namespace Doctor;
 internal sealed partial class Scan
 {
     internal Report Output => report;
-    internal void FakeInstall(string dir)
+    internal void FakeInstall(string dir, bool running)
     {
-        Locate(new[] {dir}, dir);
+        Locate(new[] {dir}, dir, running);
         Advisor();
         Settings();
         History();
@@ -52,9 +52,9 @@ internal static class Tests
             File.WriteAllText(path, data);
         }
         var scan = test();
-        scan.Locate(Array.Empty<string>(), null);
+        scan.Locate(Array.Empty<string>(), null, running: false);
         Assert(scan.Output.Main.Code=="GAME-MISSING", "missing game");
-        scan=test(); scan.Locate(new[]{"a","b"}, null);
+        scan=test(); scan.Locate(new[]{"a","b"}, null, running: false);
         Assert(scan.Output.Main.Code=="GAME-MULTIPLE", "two games, no automatic choice");
         string game=Combine(tmp, "UnsharedUsername", "游戏目录");
         FileAt(Combine(game,"release_info.json"), "{\"version\":\"v0.115.0\"}");
@@ -62,7 +62,7 @@ internal static class Tests
         FileAt(Combine(game,"data_sts2_windows_x86_64","sts2.dll"));
         var trace=Combine(ctx.Diagnostics,"install.txt");
         FileAt(trace, "advisor|failed|D:\\UnsharedUsername\\bad|manual|v0.15.0-dev");
-        Report Inspect() { var job=test(); job.FakeInstall(game); return job.Output; }
+        Report Inspect(bool running = false) { var job=test(); job.FakeInstall(game, running); return job.Output; }
         var data=Inspect();
         Assert(data.Items.Any(x=>x.Code=="ADV-MISSING"), "missing Advisor separated from missing game");
         Assert(data.Items.Any(x=>x.Code=="SET-NONE"), "missing settings");
@@ -75,6 +75,7 @@ internal static class Tests
             FileAt(Combine(nested, f));
         var example=Inspect();
         Assert(example.Main.Code=="ADV-NESTED", "nested mod and confirmed game");
+        Assert(Inspect(running: true).Main.Code=="GAME-OPEN", "running game takes priority over nested mod");
         Assert(example.Items.Any(x=>x.Code=="SET" && x.State==State.Ok), "first install doesn't require review to be enabled");
         Assert(example.Items.Any(x=>x.Code=="INST-ADVISOR"),"installer stage");
         Assert(!example.Text().Contains("UnsharedUsername") && !example.Text().Contains("76561112345678901")
@@ -106,6 +107,14 @@ internal static class Tests
         var filtered = new Scan(new Context {Symptom="列表没有对局"},CancellationToken.None,(_,_)=>{});
         filtered.AddList(8,3,"1 秒");
         Assert(filtered.Output.Main.Code=="LIST-FILTER" && filtered.Output.Advice.Contains("清空筛选"),"suggest clearing filters only after a nonempty result");
+        var config = Combine(installation, "SpireAdvisor.config.json");
+        FileAt(config, "{\"models_dir\":\"独立 模型\"}");
+        var modelScan = test();
+        modelScan.Locate(new[] {game}, game, running: false);
+        Assert(modelScan.ModelDirs().SequenceEqual(new[] {Combine(game, "独立 模型"), Combine(installation, "models"),
+            Combine(game, "mods", "models"), Combine(game, "models")}), "configured model folder and game fallbacks");
+        FileAt(config, "{\"models_dir\":\"mods/SpireAdvisor/models\"}");
+        Assert(modelScan.ModelDirs().Length == 3, "duplicate model paths scanned once");
         var app = new Application();
         var desktop = new App(ctx);
         desktop.Display(example);

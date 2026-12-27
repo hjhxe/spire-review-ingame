@@ -17,7 +17,7 @@ filters = (ROOT / "source/RunFilters.cs").read_text(encoding="utf-8")
 models += filters.split("namespace SpireReviewInGame;", 1)[1]
 for part in ("RunRating.cs", "RunLuck.cs"):
     models += (ROOT / "source" / part).read_text(encoding="utf-8").split("namespace SpireReviewInGame;", 1)[1]
-view = source[source.index("    private RunChoice? SelectedRun"):source.index("    private void Display(Report report")]
+view = source[source.index("    private RunChoice? SelectedRun"):source.index("    private void Switch(Tab tab,")]
 view = view.replace("ReviewWorker.ReadSaved", "FakeWorker.ReadSaved")
 details = source[source.index("    private static string Delta("):source.index("    private static string? GapBetween(")]
 details += source[source.index("    private static string Percent("):source.index("    private static Font CreateFont(")]
@@ -80,8 +80,15 @@ class ViewTests {
     Recorder? _checkpoints;
     enum Tab { Curve, Battles, Rating }
     Tab _tab;
-    void Switch(Tab tab) { _tab=tab; }
-    void Display(Report report, bool preserveSelection = false) { _report = report; }
+    Widget _sort = new(), _lab = new();
+    string? _positionId, _run;
+    bool _queueDirty;
+    bool InLab => _tab == Tab.Battles;
+    int switches;
+    void Switch(Tab tab, string? selection = null, bool preserveListScroll = false) {
+        switches++;
+        _tab=tab; _run=_reviewedRun; _lab.Visible=InLab; _positionId=selection;
+    }
     public static void Check(bool condition, string name) {
         if (!condition) throw new Exception(name);
         Console.WriteLine("PASS " + name);
@@ -123,6 +130,31 @@ class ViewTests {
         var done = new Report { Title = "A finished" };
         v._worker.Job.SetResult(done); v.CompletePending();
         Check(v._report == b && v._saved["A"] == done, "A final result saved without replacing B");
+
+        v = Setup();
+        v.Switch(Tab.Battles);
+        v._worker.Preview = partial; v.CompletePending();
+        Check(v.switches == 2 && v._lab.Visible, "first report renders the waiting battle view");
+        var mounted = v.switches;
+        v._dirty = v._queueDirty = false;
+        var more = new Report { Title = "A next preview" };
+        v._worker.Preview = more; v.CompletePending();
+        Check(v._report == more && v._queueDirty && v._dirty && v.switches == mounted,
+            "live preview queues a battle redraw without replacing open dropdowns");
+        v._dirty = v._queueDirty = false;
+        v._worker.Job.SetResult(done); v.CompletePending();
+        Check(v._report == done && v._saved["A"] == done && v._dirty && v._queueDirty && v.switches == mounted,
+            "final report is saved immediately and uses the same deferred battle redraw");
+        v._saved["B"] = b; v._selectedRun = 1; v.Browse();
+        Check(v._report == b && v._run == "B" && v.switches > mounted, "changing runs still replaces the battle view");
+
+        foreach (var tab in new[] { Tab.Curve, Tab.Rating }) {
+            v = Setup();
+            v._tab = tab;
+            v._worker.Preview = partial; v.CompletePending();
+            v._worker.Preview = more; v.CompletePending();
+            Check(v.switches == 2 && v._report == more, $"{tab} still refreshes on each preview");
+        }
 
         v = Setup(); FakeWorker.Read = new();
         v._selectedRun = 1; v.Browse();
@@ -322,7 +354,8 @@ class DetailTests {
         var played = nested.ChoiceResults[0];
         played.TargetCount = 2;
         played.Targets.Add(new Choice { Played = true, Win = .568, ReplaySamples = 4 });
-        ViewTests.Check(Rate(nested).Pending == 1, "incomplete targets do not fabricate a best choice");
+        ViewTests.Check(Rate(nested).Pending == 0 && Rate(nested).Score == null,
+            "missing AI pick is excluded without waiting for a batch");
         played.Targets.Add(new Choice { Ai = true, Win = .6, ReplaySamples = 4 });
         played.TargetComparison = "stable";
         played.TargetLoss = .032;
@@ -334,16 +367,55 @@ class DetailTests {
         played.TargetLoss = .001;
         ViewTests.Check(Rate(nested).Score == null, "conditional targets compare only with each other");
 
+        var pick = new Choice { Played=true, Ai=true, Win=.6, ReplaySamples=4, TargetCount=4,
+            TargetComparison="uncompared", Targets=[new Choice { Played=true, Ai=true, Win=.6, ReplaySamples=4 }] };
+        var menu = new Position { ReviewKind="choice", Pwin=.6, ReviewBefore=.7, Comparison="stable",
+            ChoiceResults=[pick, new Choice { Win=.632, ReplaySamples=4 }] };
+        var report = new Report { Points=[menu] };
+        RunRating Compare(bool aiFirst=false) => RunRating.Decisions(report, aiFirst);
+        ViewTests.Check(Compare().Pending==0 && Near(Compare().Score,50) && Near(Compare(true).Score,50),
+            "a single shared card retains the operation loss without waiting");
+        menu.ChoiceResults[1].Win=.6;
+        ViewTests.Check(Compare().Count==0 && Compare().Pending==0,
+            "one known card alone cannot create a spread");
+        pick.Targets[0].Ai=false;
+        pick.Targets.Add(new Choice { Ai=true, Win=.568, ReplaySamples=4 });
+        pick.TargetComparison="stable";
+        pick.TargetLoss=0;
+        ViewTests.Check(menu.PartialTargets && Near(Compare().Score,100) && Near(Compare(true).Score,50),
+            "actual card can be better than the AI pick before full expansion");
+        pick.Targets.Add(new Choice { Win=.632, ReplaySamples=4 });
+        pick.Win=.632;
+        pick.TargetLoss=.032;
+        ViewTests.Check(menu.PartialTargets && Near(Compare().Score,50) && Compare(true).Score < 50,
+            "a third evaluated card sets the benchmark even while more cards are available");
+        pick.Targets.Add(new Choice { Win=.664, ReplaySamples=4 });
+        pick.Win=.664;
+        pick.TargetLoss=.064;
+        ViewTests.Check(!menu.PartialTargets && Near(Compare().Score,100*Math.Pow(2,-6.2/3)),
+            "manual expansion uses the newly evaluated highest win rate");
+        pick.TargetCount=5;
+        pick.Targets[3].Win=null;
+        ViewTests.Check(Compare().Score==null && Compare().Pending==0 && Compare(true).Score==null,
+            "missing win rates are excluded without queuing another analysis");
+
         static Position Fight(int floor, double q=.4, int hp=10) => new Position {
             ReviewKind="fight", Floor=floor, Model="m", Hp=hp, Pwin=q, Kind=hp > 0 ? "REWARD" : "COMBAT",
             Battle=new Battle { Floor=floor, Actual=hp, ActualWin=q }
         };
         static JsonElement Replay(int floor, double player=.4, double ai=.3, int start=1,
-                bool victory=false, int hp=10, int aiHp=10) => JsonSerializer.SerializeToElement(new {
+                bool victory=false, int hp=10, int aiHp=10, string? modelHash=null) => JsonSerializer.SerializeToElement(new {
+            modelHash,
             ok=true, mode="takeover", floor, model="m", fromTurn=start, maxTurns=0, modelEnded=true,
             playerWon=hp>0, modelWon=aiHp>0, playerFinalHp=hp, modelFinalHp=aiHp,
             postCombat=new {player, ai, victory, attempt="verified"}
         });
+        var identified = Fight(1);
+        identified.ModelHash = "first";
+        ViewTests.Check(RunRating.Combat(new[] { identified }, f => (Replay(f, modelHash:"first"), null)).Count == 1 &&
+            RunRating.Combat(new[] { identified }, f => (Replay(f, modelHash:"other"), null)).Count == 0 &&
+            RunRating.Combat(new[] { identified }, f => (Replay(f), null)).Count == 0,
+            "matching weights required even for identical model names");
         var fights = Enumerable.Range(1,11).Select(f => Fight(f)).ToArray();
         var combat = RunRating.Combat(fights, f => (Replay(f, ai:f==2 ? .432 : .4), null));
         ViewTests.Check(combat.Count == 11 && Math.Abs(combat.Score!.Value - (.8*1050/11 + .2*75)) < 1e-9,
@@ -459,22 +531,27 @@ class DetailTests {
             ViewTests.Check(Luck().Score==100*after, "luck stays inside the score ring at "+after);
         }
 
-        var chosenRoute = ChoiceAt(.6, .4);
+        var chosenRoute = ChoiceAt(.6, .2);
         chosenRoute.ChoiceResults[0].Ai = false;
         chosenRoute.ChoiceResults[1].Ai = true;
-        var comebackRun = new Report { Result="通关", Points=[chosenRoute, new Position { Pwin=.5 }] };
+        var comebackRun = new Report { Result="通关", Points=[chosenRoute, new Position { Pwin=.32 }] };
         var player = RunRating.Decisions(comebackRun);
         var ai = RunRating.Decisions(comebackRun, aiFirst:true);
         var tied = RunRating.Combat(fights, f => (Replay(f, ai:.4), null));
         r.Decisions = [Travel(1,1,.8),Step("EVENT",2,.8),Travel(2,1,.8),Step("EVENT",3,.8)];
         var threshold = Luck();
+        ViewTests.Check(RunRating.Earned(comebackRun,player,player,tied,threshold)==RunAchievements.None,
+            "a win at a minimum of 32 percent with an unplayed 20 percent alternative gives no comeback");
+        comebackRun.Points.Add(new Position { Pwin=.30 });
         ViewTests.Check(threshold.Score==30 && RunRating.Earned(comebackRun,player,player,tied,threshold)==RunAchievements.None,
-            "ties, exactly 30 luck, exactly 50 percent and unplayed alternatives give no award");
+            "ties, exactly 30 luck and exactly 30 percent win probability give no award");
         ViewTests.Check(RunRating.Earned(comebackRun,player,ai,tied,threshold)==RunAchievements.Decisions,
             "winning a decision comparison uses the AI first choice");
         ViewTests.Check(RunRating.Earned(comebackRun,player,empty,ahead,empty)==RunAchievements.Combat,
             "combat above 100 earns its own award even without comparable decision or luck scores");
-        comebackRun.Points.Add(new Position { Pwin=.4999 });
+        comebackRun.Points.Add(new Position { Pwin=.2999 });
+        ViewTests.Check(RunRating.Earned(comebackRun,player,player,tied,threshold)==RunAchievements.Comeback,
+            "a win after dipping to 29.99 percent qualifies before display rounding");
         r.Decisions.AddRange([Travel(3,1,.8),Step("EVENT",4,.8)]);
         var unlucky = Luck();
         ViewTests.Check(unlucky.Score<30 && RunRating.Earned(comebackRun,player,ai,ahead,unlucky)==
@@ -490,16 +567,16 @@ class DetailTests {
             "missing scores, invalid estimates and unrelated frames cannot earn achievements");
         var partial = ChoiceAt(.4,.6);
         partial.ChoiceResults[0].TargetCount=1;
-        var waiting = Rate(best,partial);
+        var available = Rate(best,partial);
         var fighting = RunRating.Combat(fights, f => f==1 ? (Replay(f),null) : default);
         r.Decisions.AddRange([Travel(7,.70,.51),open]);
         r.Points=[death];
         var rolling = RunRating.Luck(r, _=>default);
-        ViewTests.Check(waiting.Score>ai.Score && fighting.Score>100 && rolling.Score<30 && rolling.Pending==1 &&
-            RunRating.Earned(comebackRun,waiting,ai,fighting,rolling)==RunAchievements.Comeback,
-            "provisional scores wait independently while a confirmed comeback remains visible");
-        ViewTests.Check(RunRating.Earned(comebackRun,player,Rate(loss,partial),tied,threshold)==RunAchievements.Comeback,
-            "a provisional AI score cannot award a decision win");
+        ViewTests.Check(available.Count==1 && available.Pending==0 && fighting.Score>100 && rolling.Score<30 && rolling.Pending==1 &&
+            RunRating.Earned(comebackRun,available,ai,fighting,rolling)==(RunAchievements.Decisions | RunAchievements.Comeback),
+            "decision award uses verified choices while combat and luck still wait");
+        ViewTests.Check(RunRating.Earned(comebackRun,player,Rate(partial),tied,threshold)==RunAchievements.Comeback,
+            "an absent AI score cannot award a decision win");
     }
 
     static void CheckOutcomeLuck() {
@@ -633,8 +710,9 @@ class DetailTests {
             "unplayed campfire target does not trigger a rating expansion");
         var pick = r.Points[1].PlayedOperation!;
         pick.TargetCount=3;
-        ViewTests.Check(RunRating.Decisions(r).Pending==1 && RunRating.Decisions(r).Score==null,
-            "played campfire target still waits for all candidate cards");
+        ViewTests.Check(RunRating.Decisions(r).Pending==0 && Near(RunRating.Decisions(r).Score,50) &&
+            Near(RunRating.Decisions(r,aiFirst:true).Score,100),
+            "linked campfire scores use the available cards without an expansion");
         pick.TargetCount=2;
         pick.Targets[0].Win=.598; pick.TargetLoss=.002;
         ViewTests.Check(RunRating.Decisions(r).Score==null && RunRating.Decisions(r,aiFirst:true).Count==0,
@@ -947,6 +1025,8 @@ def main():
         (root / "Program.cs").write_text(isolated, encoding="utf-8")
         diagnostics = (ROOT / "source/ReviewDiagnostics.cs").read_text(encoding="utf-8")
         (root / "ReviewDiagnostics.cs").write_text(diagnostics.replace("namespace SpireReviewInGame;", ""), encoding="utf-8")
+        model_paths = (ROOT / "source/AdvisorModelPaths.cs").read_text(encoding="utf-8")
+        (root / "AdvisorModelPaths.cs").write_text(model_paths.replace("namespace SpireReviewInGame;", ""), encoding="utf-8")
         (root / "bridge").mkdir()
         (root / "bridge/python.path").write_text(sys.executable)
         (root / "bridge/bridge.py").write_text('''

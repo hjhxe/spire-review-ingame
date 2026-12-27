@@ -60,6 +60,49 @@ def _config():
 
 
 class FloorTests(unittest.TestCase):
+    def test_full_previews_coalesce_and_flush_before_step_reconstruction(self):
+        sent = []
+        previews = progressive._Previews(lambda: sent.append(now), lambda: (0, ""))
+        with patch.object(progressive, "monotonic", lambda: now):
+            for now in range(1, 6):
+                previews.update()
+            self.assertEqual(sent, [1, 4])
+            previews.flush()
+            previews.flush()
+            self.assertEqual(sent, [1, 4, 5])
+
+    def test_focused_preview_bypasses_interval_including_completion(self):
+        emit = Mock()
+        priority = Mock(return_value=(0, ""))
+        previews = progressive._Previews(emit, priority)
+        with patch.object(progressive, "monotonic", return_value=1):
+            previews.update()
+            previews.update()
+            emit.assert_called_once()
+            previews.update(" · 优先处理第 2 层")
+            priority.return_value = (2, "a:4")
+            previews.update()  # Finished selection no longer has a progress suffix.
+            previews.flush()
+            self.assertEqual(emit.call_count, 3)
+
+    def test_floor_wait_is_scoped_to_analysis_even_when_cancelled(self):
+        for before, during in [(None, "1"), ("0", "1"), ("20", "20")]:
+            with self.subTest(before=before), patch.dict(os.environ), \
+                    patch.object(progressive.review, "read_json", return_value={}), \
+                    patch.object(progressive.room_replay, "available", return_value=False):
+                if before is None:
+                    os.environ.pop("KMP_BLOCKTIME", None)
+                else:
+                    os.environ["KMP_BLOCKTIME"] = before
+
+                def analyze(*args):
+                    self.assertEqual(os.environ.get("KMP_BLOCKTIME"), during)
+                    raise progressive.AnalysisCancelled()
+
+                with patch.object(progressive, "_analyze", analyze), self.assertRaises(progressive.AnalysisCancelled):
+                    progressive.analyze(Path("a.run"), None, None, None, None)
+                self.assertEqual(os.environ.get("KMP_BLOCKTIME"), before)
+
     def test_workers_are_opt_in_and_bounded(self):
         with patch.dict(os.environ, clear=True):
             self.assertEqual(parallel.worker_count(40), 1)

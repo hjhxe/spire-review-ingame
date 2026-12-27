@@ -11,8 +11,12 @@ internal static class ReviewHelp
     };
 
     internal enum Illustration { None, AiWeight, ChoiceLoss, Legend }
-    internal sealed record HelpItem(string Question, string Answer, Illustration Example = Illustration.None,
-        string? Note = null, string? AfterNote = null);
+    internal sealed record HelpItem(string Question, (string Text, string? Note)[] Sections,
+        Illustration Example = Illustration.None)
+    {
+        public HelpItem(string question, string answer, Illustration example = Illustration.None)
+            : this(question, [(answer, null)], example) { }
+    }
 
     public static readonly HelpItem[] Questions =
     {
@@ -38,12 +42,17 @@ internal static class ReviewHelp
             "「AI 托管」从你指定的回合开始接管战斗，直到战斗结束。这里展示的是 AI 在当前回合的打法。\n\n" +
             "例如，在右侧选择「从 T1 起」重打，AI 就会接管整场战斗。查看第 3 回合时，「AI 决策」依据的是你打完前两回合后的局面，「AI 托管」依据的则是 AI 自己打完前两回合后的局面。"),
         new("运气、决策和战斗是怎么评分的？",
-            "运气　50 分为中性。战斗、翻牌、事件和商店的胜率变化与各自基准比较。\n" +
-            "随机结果按实际胜率与预期胜率的差值计分。\n\n" +
-            "决策　将你的选择与当前局面下预计胜率最高的选项比较。胜率损失越小，得分越高。",
-            Note: "* 得分高于 AI，表示按预计胜率衡量，你本局的选择整体优于 AI 一选，但不能 100% 证明你的决策水平更高。\n" +
-                  "已有少量证据表明，预计胜率更高的选项，实际表现可能劣于预计胜率较低的 AI 一选。",
-            AfterNote: "战斗　以 AI 战斗结果为 100 分基准，逐场比较双方的通关率损失。超过 100 分表示整体优于 AI。"),
+        [
+            ("运气　50 分为中性。战斗、翻牌、事件和商店的胜率变化与各自基准比较。\n" +
+             "随机结果按实际胜率与预期胜率的差值计分。",
+             "这项评分是否能反映实际情况，我们还在测试中。"),
+            ("决策　将你的选择与当前局面下预计胜率最高的选项比较。胜率损失越小，得分越高。",
+             "得分高于 AI，表示按预计胜率衡量，你本局的选择整体优于 AI 一选，但不能 100% 证明你的决策水平更高，" +
+             "因为我们发现过少量证据表明，有时预计胜率更高的选项，实际表现可能劣于预计胜率较低的 AI 一选。\n" +
+             "即使决策分很低，也不代表你的选择一定很糟糕，因为 AI 可能会低估某些流派的胜率，比如静默猎手的小刀流。"),
+            ("战斗　以 AI 战斗结果为 100 分基准，逐场比较双方的通关率损失。超过 100 分表示整体优于 AI。",
+             "这项评分比较准确。"),
+        ]),
         new("为什么有些选项模拟 4 次，有些模拟 32 次？",
             "每个选项首先模拟 4 次。如果各自的模拟过程和结果始终一致，就会提前结束。\n\n" +
             "如果出现波动，则根据选项之间的差距和波动程度，逐步增加模拟次数。\n\n" +

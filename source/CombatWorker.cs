@@ -28,6 +28,7 @@ internal sealed class CombatWorker(string python, string bridge, string path) : 
         };
         info.Environment["PYTHONUTF8"] = "1";
         info.Environment["PYTHONIOENCODING"] = "utf-8";
+        AdvisorModelPaths.Apply(info);
         foreach (string value in new[] {
             "-B", "-X", "utf8", "-u", Path.Combine(Path.GetDirectoryName(bridge)!, "combat_worker.py"),
             "--run", path, "--desktop-replay", "--cancel", _cancel

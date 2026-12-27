@@ -108,8 +108,7 @@ internal sealed partial class ReviewView
         if (_queueRun != _run) return "";
         if (_scanError.Length > 0) return "无法读取战斗录制";
         if (_recorded != null && !_recorded.ContainsKey(_floor)) return "缺少录制数据，无法计算";
-        // Only opened comparisons and T1 takeovers enter the automatic queue.
-        if (start == 0 ? !_diffRequested.Contains(_floor) : start != 1 || !_jobs.Contains(_floor))
+        if (start == 0 ? !DecisionFloors.Contains(_floor) : start != 1 || !_jobs.Contains(_floor))
             return "";
         return _paused ? "分析已暂停" : WaitingForBattle;
     }

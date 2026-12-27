@@ -27,7 +27,30 @@ class ModeGuardTests(unittest.TestCase):
         self.assertTrue(combat_actions.unsupported_run_reason({"game_mode": "standard", "modifiers": ["DRAFT"], "players": [{}]}))
         self.assertTrue(combat_actions.unsupported_run_reason({"game_mode": "standard", "players": [{}, {}]}))
 
-    def test_custom_seed_only_allowed_at_a10(self):
+    def test_seeded_standard_custom_lobby_all_ascensions(self):
+        for ascension in range(11):
+            with self.subTest(ascension=ascension):
+                run = dict(game_mode="standard", is_custom_game=True, ascension=ascension,
+                           seed="TESTSEED", modifiers=[], players=[{}])
+                self.assertEqual(combat_actions.unsupported_run_reason(run), "")
+
+    def test_custom_checkpoint_requires_unmodified_solo_standard_history(self):
+        run = dict(game_mode="standard", is_custom_game=True, ascension=10,
+                   seed="TESTSEED", modifiers=[], players=[{}])
+        for key in ("game_mode", "ascension", "seed", "modifiers", "players"):
+            with self.subTest(missing=key):
+                self.assertTrue(combat_actions.unsupported_run_reason({k: v for k, v in run.items() if k != key}))
+        for key, values in (
+            ("game_mode", ["daily", "blitz", "dread", "custom", " "]),
+            ("ascension", [-1, 11, True, "5"]), ("seed", ["", "  ", 42]),
+            ("modifiers", [["DRAFT"], [None], None]), ("players", [[{}, {}], [None], []]),
+            ("is_custom_game", ["true", 1, None]),
+        ):
+            for value in values:
+                with self.subTest(field=key, value=value):
+                    self.assertTrue(combat_actions.unsupported_run_reason({**run, key: value}))
+
+    def test_legacy_custom_flag_only_allowed_at_a10(self):
         self.assertEqual(
             combat_actions.unsupported_run_reason({"game_mode": "standard", "custom": True, "ascension": 10, "players": [{}]}),
             "",

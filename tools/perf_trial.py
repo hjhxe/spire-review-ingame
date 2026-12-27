@@ -31,7 +31,8 @@ def inputs(review, room_replay, path, mod, engine):
     files = [path, mod / "SpireAdvisor.json", mod.parent.parent / "release_info.json"]
     files += [entry[0] for folder in sessions for entry in journal.entries(folder)]
     files += list(room_replay.archive_for(run).glob("*.save"))
-    files += list((review.ADVISOR / "models").glob("*.pt"))
+    import advisor_models
+    files += list(advisor_models.discover(mod, review.ADVISOR / "models").values())
     files += list((mod / "server").rglob("*.py")) + list((mod / "vocab").glob("*.json"))
     files += [p for p in engine.rglob("*") if p.is_file() and p.suffix not in (".log", ".pyc")]
     checksum = hashlib.sha256()

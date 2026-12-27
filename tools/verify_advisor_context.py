@@ -62,8 +62,7 @@ def run_diff(session_name: str, target_serials: list[int], neg_serial: int | Non
     adv_mod = review.search_game()
     if adv_mod is None:
         raise RuntimeError("SpireAdvisor installation not found.")
-    sys.path.insert(0, str(adv_mod / "server"))
-    from infer import AdvisorEngine  # type: ignore
+    import advisor_models
 
     folder = review.ADVISOR / "frames" / session_name
     entries = review.frame_files(folder)
@@ -93,8 +92,9 @@ def run_diff(session_name: str, target_serials: list[int], neg_serial: int | Non
             "raw": raw_by_serial[ser],
         })
 
-    ckpt = sorted((review.ADVISOR / "models").glob(f"{char_name}-*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)[0]
-    engine = AdvisorEngine(ckpt=ckpt, vocab_dir=adv_mod / "vocab", device="cpu")
+    selected = advisor_models.discover(adv_mod, review.ADVISOR / "models")
+    ckpt = advisor_models.choose(selected, char_name)
+    engine = advisor_models.load(ckpt, adv_mod / "vocab")
     print(f"=== Diff A vs B: session={session_name}, char={char_name}, model={ckpt.name} ===")
 
     def snap(game: str, resp: dict) -> dict:

@@ -15,7 +15,8 @@ internal sealed class BattleItemArt
     {
         if (id.Length == 0) return (null, "");
         var key = (kind, id, level);
-        if (_items.TryGetValue(key, out var cached)) return cached;
+        if (_items.TryGetValue(key, out var cached) &&
+            (cached.Icon == null || GodotObject.IsInstanceValid(cached.Icon))) return cached;
         Texture2D? icon = null;
         string text = "";
         string? template = null;
@@ -55,6 +56,7 @@ internal sealed class BattleItemArt
         {
             // Some descriptions require an active owner. Keep the recorded data and any usable art.
         }
+        if (!GodotObject.IsInstanceValid(icon)) icon = null;
         return _items[key] = (icon, BattleItemText.Plain(text, template));
     }
 

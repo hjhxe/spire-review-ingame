@@ -92,10 +92,10 @@ internal sealed partial class Scan
         var chosen = candidates.FirstOrDefault(p => string.Equals(p, local?.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) ??
             candidates.FirstOrDefault(p => LocalPath(configured) &&
                 string.Equals(p, GetFullPath(configured).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
-        Locate(candidates, chosen);
+        Locate(candidates, chosen, Context.Running());
     }
 
-    internal void Locate(string[] roots, string chosen)
+    internal void Locate(string[] roots, string chosen, bool running)
     {
         if (roots.Length == 0)
         {
@@ -116,7 +116,6 @@ internal sealed partial class Scan
         var missing = new[] { "SlayTheSpire2.exe", "data_sts2_windows_x86_64/sts2.dll" }
             .Where(x => !File.Exists(Combine(game, x))).ToArray();
         gameOk = version == Rules.Value("game") && missing.Length == 0;
-        var running = Context.Running();
         var evidence = $"游戏 {version} · 要求 {Rules.Value("game")} · 找到 {roots.Length} 份 · " +
             (running ? "正在运行" : "已退出");
         if (missing.Length > 0) evidence += " · 缺少 " + string.Join("、", missing);

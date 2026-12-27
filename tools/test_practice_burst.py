@@ -68,7 +68,7 @@ class BurstTest(unittest.TestCase):
                                          _resolve_combat_engine=lambda _: (), _extract_event_choice_keys=lambda *_: [],
                                          _extract_disabled_melted=lambda *_: []))
         self.client = self.enterContext(patch.object(combat_replay, "CombatReplayClient"))
-        self.replay = self.client.return_value.__enter__.return_value.run_baseline
+        self.replay = self.client.return_value.run_baseline
         self.replay.return_value = self.baseline, 0
 
     def call(self, **changes):
@@ -122,16 +122,14 @@ class BurstTest(unittest.TestCase):
         self.client.assert_not_called()
         self.first.unlink()
         self.next.write_bytes(self.raw[2])
-        with self.assertRaises(ValueError):
-            self.call(seq=1, serial=7)
+        self.assertEqual(self.call(seq=1, serial=7)[0], [])
 
     def test_missing_inputs_between_observations_replay_from_the_last_scan(self):
         for action in self.actions[1:3]:
             action.update(serial=0, session="")
         self.assertEqual(self.call(seq=3)[0], [dict(raw=self.raw[i], chosen=i) for i in (0, 1)])
         self.next.write_bytes(self.raw[2])
-        with self.assertRaisesRegex(ValueError, "前后的局面"):
-            self.call(seq=2)
+        self.assertEqual(self.call(seq=2)[0], [dict(raw=self.raw[0], chosen=0)])
 
     def test_invalid_location_or_missing_decision_does_not_launch_host(self):
         for change in (dict(attempt_id="other"), dict(floor=4), dict(session="other"), dict(serial=7),
@@ -161,32 +159,34 @@ class BurstTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "动作不符"):
             self.call()
         self.forced.clear()
-        with self.assertRaisesRegex(ValueError, "唯一"):
+        with self.assertRaisesRegex(ValueError, "决策记录"):
             self.call()
 
-    def test_counter_lag_requires_exact_next_scan_and_preserves_recorded_observation(self):
+    def test_counter_lag_and_missing_next_scan_use_host_inputs(self):
         recorded = self.raw[0][:64] + b"lag" + self.raw[0][-1:]
         self.first.write_bytes(recorded)
         with patch.object(combat_replay, "_classify_relic_counter_diff", return_value="transient"):
-            self.assertEqual(self.call(seq=2)[0], [dict(raw=recorded, chosen=0)])
+            self.assertEqual(self.call(seq=2)[0], [dict(raw=self.raw[0], chosen=0)])
             self.next.write_bytes(recorded)
-            with self.assertRaises(ValueError):
-                self.call()
-            self.next.write_bytes(self.raw[3])
-            self.actions[-1]["serial"] = 8
-            self.next.rename(self.next.with_name("00008-Combat.bin"))
-            with self.assertRaises(ValueError):
-                self.call()
+            self.assertEqual(len(self.call()[0]), 2)
+            self.next.unlink()
+            self.assertEqual(len(self.call()[0]), 2)
 
-    def test_each_boundary_and_explicit_recorded_choice_must_match(self):
-        for path in (self.first, self.next):
-            original = path.read_bytes()
-            path.write_bytes(original[:-1] + b"x" + original[-1:])
-            with self.assertRaisesRegex(ValueError, "前后的局面"):
-                self.call()
-            path.write_bytes(original)
-        self.log.write_text(json.dumps(dict(game="s", step=0, kind="Combat", chosen=1)))
-        with self.assertRaisesRegex(ValueError, "第一手"):
+    def test_boundary_or_advisor_choice_mismatch_is_diagnostic_only(self):
+        expected = [dict(raw=self.raw[i], chosen=i) for i in (0, 1)]
+        with patch.object(practice_burst.combat_diagnostics, "record") as note:
+            for path in (self.first, self.next):
+                original = path.read_bytes()
+                path.write_bytes(original[:-1] + b"x" + original[-1:])
+                self.assertEqual(self.call()[0], expected)
+                path.write_bytes(original)
+            self.log.write_text(json.dumps(dict(game="s", step=0, kind="Combat", chosen=1)))
+            self.assertEqual(self.call()[0], expected)
+            self.assertEqual(note.call_count, 3)
+
+    def test_replay_vocabulary_must_still_match(self):
+        self.first.write_bytes(self.raw[0][:12] + b"x" + self.raw[0][13:])
+        with self.assertRaisesRegex(ValueError, "词表"):
             self.call()
 
     def test_no_prefix_when_host_cannot_verify_all_actions(self):
@@ -245,8 +245,7 @@ class BurstTest(unittest.TestCase):
             (self.next.parent / f"{serial:05d}-CardSelect.bin").write_bytes(raw)
         self.assertEqual(len(self.call()[0]), 2)
         self.next.write_bytes(self.raw[6])
-        with self.assertRaisesRegex(ValueError, "前后的局面"):
-            self.call()
+        self.assertEqual(len(self.call()[0]), 2)
 
     def test_no_handoff_at_automatic_potion_or_unanchored_choice(self):
         self._replace_with_choice(1, 6)
@@ -279,5 +278,5 @@ class BurstTest(unittest.TestCase):
         self.assertEqual(records, [dict(raw=self.raw[i], chosen=i) for i in (0, 1)])
         self.assertEqual(expected, hashlib.sha256(self.raw[2][64:]).hexdigest())
         hashes[1] = "wrong"
-        with self.assertRaisesRegex(ValueError, "逐帧核实"):
-            self.call(seq=6)
+        # Timing is known. Differences in the observations cannot veto replay.
+        self.assertEqual(self.call(seq=6)[0], records)

@@ -135,6 +135,8 @@ class SingleTargetTests(unittest.TestCase):
         self.assertIs(result["points"][0]["initial"]["choice_results"], initial)
         self.assertEqual(result["points"][0]["pwin"], .6)
         self.assertNotIn("initial",point)
+        with self.assertRaises(RuntimeError):
+            progressive.merge_deep(old, dict(point, model_hash="first"), dict(origin, model_hash="other"), deep)
         for changed, rows in ((dict(origin,model="x"),deep),(dict(origin,actual_win=.64),deep),
                               (origin,initial),(origin,[])):
             with self.assertRaises(RuntimeError):

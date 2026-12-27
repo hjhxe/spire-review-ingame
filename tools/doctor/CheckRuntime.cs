@@ -75,15 +75,41 @@ internal sealed partial class Scan
                 "检查同一环境中的 numpy、torch 和 pythonw，再运行安装程序。", 85);
     }
 
+    internal string[] ModelDirs()
+    {
+        var data = Environment.GetEnvironmentVariable("SPIRE_ADVISOR_LOG_DIR");
+        var primary = Combine(ctx.Local, "SpireAdvisor", "models");
+        if (advisor == null) return new[] { primary };
+        if (!string.IsNullOrEmpty(data))
+            primary = Combine(game, data, "models");
+        var config = Combine(advisor, "SpireAdvisor.config.json");
+        if (File.Exists(config))
+        {
+            try
+            {
+                var custom = Json(config).Value("models_dir").Trim();
+                if (custom.Length != 0) primary = Combine(game, custom);
+            }
+            catch (Exception) { } // Unreadable configuration also defaults in Advisor.
+        }
+        return SpireReviewInGame.AdvisorModelPaths.Candidates(advisor, primary).Where(LocalPath).ToArray();
+    }
+
     private void Models()
     {
-        var dir = Combine(ctx.Local, "SpireAdvisor", "models");
-        var files = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.pt") : Array.Empty<string>();
+        var dirs = ModelDirs();
+        var files = dirs.Where(Directory.Exists).SelectMany(d => Directory.GetFiles(d, "*.pt"))
+            .Where(p => new FileInfo(p).Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        // With a verified server, use its metadata and version selection, even for
+        // nonstandard file names. The static check remains available without Python.
+        var test = advisorOk && active?.CanInfer == true && files.Length > 0
+            ? Probe.Run(active.File, new {task="models", advisor, dirs, roles=Roles}, 120, cancel)
+            : null;
         var duplicates = new List<string>();
         foreach (var role in Roles)
         {
             int n = files.Count(f => GetFileName(f).StartsWith(role + "-", StringComparison.OrdinalIgnoreCase));
-            if (n > 0) roles.Add(role);
+            if (test?.Get("discovery") == "ok" ? test.Number("found" + role) == 1 : n > 0) roles.Add(role);
             if (n > 1) duplicates.Add(role);
         }
         var missing = Roles.Except(roles).ToArray();
@@ -94,16 +120,20 @@ internal sealed partial class Scan
             (missing.Length > 0 ? " · 缺少 " + string.Join("、", missing) : "") +
             (duplicates.Count > 0 ? " · 重复 " + string.Join("、", duplicates) : ""),
             "请核对 Advisor 模型目录中已解压的 .pt 文件。", 57);
-        if (!advisorOk || active?.CanInfer != true || roles.Count == 0)
+        if (test == null)
         {
             report.Add(Skip, "MODEL-LOAD", "模型加载", "需要正确的 Advisor、Python 环境和模型文件。");
             return;
         }
-        var test = Probe.Run(active.File, new {task="models", advisor, models=dir, roles}, 120, cancel);
         if (test.Get("server") == "different")
         {
             report.Add(Warn, "ADV-DIFF", "Advisor 推理程序与参考版本不同", "已跳过模型加载，未运行这个目录的推理脚本。",
                 "请核对官方 Advisor 版本，或把本图发给作者。", 60);
+            return;
+        }
+        if (test.Success && roles.Count == 0)
+        {
+            report.Add(Skip, "MODEL-LOAD", "模型加载", "未识别到可用角色。");
             return;
         }
         var failed = roles.Where(r => test.Get(r) != "ok").ToArray();

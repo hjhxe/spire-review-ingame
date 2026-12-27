@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import base64
 from collections import Counter, defaultdict, deque
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -20,8 +21,9 @@ import review
 import single_target
 from choice_flow import menu_phase
 
-REVISION = 42
+REVISION = 43
 SAMPLE_BATCHES = (4, 8, 16, 32)
+MAX_CHOICE_PEEKS = 192
 ENGINE = review.HERE.parent / "replay-engine"
 DEATH = object()  # distinct from a model estimate of 0 and a failed draw (None)
 
@@ -174,6 +176,27 @@ def consistent_gold_gain(deltas, samples):
     return gain if gain is not None and gain > 0 else None
 
 
+def _choice_peek(backend, frame, key, serial, previous, expected, model, cache):
+    """Share read-only inferences across the real outcome, menus and simulated draws of one choice."""
+    payload = bytes(frame.payload)
+    # Ignore only the encoding duration for comparisons. Advisor still sees the original payload.
+    timing = int(backend.schema.H.HOST_US) * 4
+    digest = hashlib.sha256(payload[:timing] + payload[timing + 4:]).digest()
+    identity = previous, digest, getattr(frame, "relic_digest", None)
+    context = backend.engine.games.get(key)
+    model_hash = backend.model_hash
+    slot = key, serial, expected, model, model_hash, identity
+    cached = cache.get(slot)
+    if cached is not None and cached[0] is context:
+        return identity, cached[1]
+    result = backend.evaluate(backend.decode(payload), payload, key, serial, previous, True, expected)
+    if (context is not None and context is backend.engine.games.get(key) and len(cache) < MAX_CHOICE_PEEKS
+            and result.get("ok") and result.get("model") == model and result.get("model_hash") == model_hash
+            and not result.get("character_mismatch") and not result.get("trackers_reset")):
+        cache[slot] = context, result
+    return identity, result
+
+
 def archive_for(run, *, root=None):
     seed, started = run.get("seed"), run.get("start_time")
     if not isinstance(seed, str) or not isinstance(started, int):
@@ -233,10 +256,16 @@ class ReplayProcess:
             buffer.append(line.strip()[:300])
 
     def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None):
-        if self.failed:
-            raise RuntimeError("房间重放进程已停止")
         command = dict(save=str(file), actions=actions, flags=flags & 0xFFFFFFFF, fork=fork, seed=seed,
                        disabledMelted=disabled_melted, counterStates=counter_states, pageNumber=page_number)
+        return self._exchange(command)
+
+    def reload_hash(self, encoded):
+        return self._exchange({"reloadSource": encoded})
+
+    def _exchange(self, command):
+        if self.failed:
+            raise RuntimeError("房间重放进程已停止")
         try:
             if self.process is None:
                 self._start()
@@ -246,6 +275,10 @@ class ReplayProcess:
             if response is None:
                 raise EOFError
             response = json.loads(response)
+            if "reloadSource" in command:
+                if response.get("error") or not response.get("reloadHash"):
+                    raise ValueError("无法核实读档自动保存的内容")
+                return response["reloadHash"]
             self.evidence = response.get("evidence")
             return decode_response(response)
         except (OSError, Empty, EOFError, ValueError) as exc:
@@ -276,6 +309,20 @@ class ReplayProcess:
         with suppress(OSError):
             process.stdout.close()
             process.stderr.close()
+
+
+@lru_cache(maxsize=16)
+def reload_hash(directory, source):
+    """Journal validation runs before room replay, including in combat and practice."""
+    # In a Steam process, starting the host directly can crash during GameBoot.
+    # All Windows callers need the same isolation, even without a room client.
+    if os.name == "nt":
+        from replay_desktop import DesktopReplay
+        client = DesktopReplay(directory)
+    else:
+        client = ReplayProcess(directory)
+    with closing(client):
+        return client.reload_hash(base64.b64encode(source).decode("ascii"))
 
 
 def trailer_entries(frame, schema):
@@ -744,16 +791,14 @@ class RoomReplay:
         key = f"{session}:native:{observed['serial']}"
         backend.engine.games[key] = context
         try:
-            real_payload = bytes(actual.payload)
-            real_eval = backend.evaluate(backend.decode(real_payload), real_payload, key, serial, picked, True, expected)
+            cache = {}
+            _, real_eval = _choice_peek(backend, actual, key, serial, picked, expected, observed["model"], cache)
             played_win = review.probability(real_eval.get("pwin"))
             if played_win is None or real_eval.get("model") != observed["model"]:
                 observed["replay_status"] = "当前模型无法读取重放结果"
                 return []
             observed["actual_win"] = played_win
             observed["replay_status"] = "正在比较各项预计胜率"
-            # Only identical peek calls within this frozen decision context can be reused.
-            cache = {}
             continuations = defaultdict(set)
             menus = {}
             varied = set()
@@ -816,8 +861,7 @@ class RoomReplay:
                     return None
                 targets = single_target.options(menu, s)
                 if conditional:
-                    payload = bytes(menu.payload)
-                    result = backend.evaluate(backend.decode(payload), payload, key, serial, index, True, expected)
+                    _, result = _choice_peek(backend, menu, key, serial, index, expected, observed["model"], cache)
                     ai = single_target.policy(result, targets) if result.get("model") == observed["model"] else None
                 if ai not in targets or (index == picked and target not in targets):
                     raise ValueError("无法核实单张选牌的实选或 AI 首选")
@@ -919,18 +963,8 @@ class RoomReplay:
             if (not complete_layout(frame, reference, s) or
                     (not frame.gvals[s.G.IN_COMBAT] and not getattr(frame, "relic_digest", None))):
                 return None
-            payload = bytes(frame.payload)
-            # HOST_US is the duration of encoding the observation. Ignore ONLY
-            # this transport field for reuse, never edit the payload sent to Advisor.
-            timing = int(s.H.HOST_US) * 4
-            digest = hashlib.sha256(payload[:timing] + payload[timing + 4:]).digest()
-            identity = (actions[-1], digest, getattr(frame, "relic_digest", None))
+            identity, result = _choice_peek(backend, frame, key, serial, actions[-1], expected, model, cache)
             trajectory.append(identity)
-            result = cache.get(identity)
-            if result is None:
-                result = backend.evaluate(backend.decode(payload), payload, key, serial, actions[-1], True, expected)
-                if len(cache) < 128:
-                    cache[identity] = result
             if result.get("model") != model:
                 return None
             targets = single_target.options(frame, s) if len(trajectory) == 1 and inspect_menu else []

@@ -52,14 +52,24 @@ internal sealed class RunJournal : IDisposable
     private sealed record Entry(Branch Branch, long Sequence, string Type, int Act, int Floor,
         object Fields, byte[]? Frame);
     internal sealed record SavePoint(Branch Branch, long Through, int Act, int Floor);
-    private sealed record Origin(bool Loaded, string? Checkpoint = null, SavePoint? Parent = null);
+    // A normal save has a cursor before the write. IncrementNumReloads writes
+    // the loaded DTO before Launch, so its cursor and receipt can arrive in
+    // either order. Join them only for that same single-player setup.
+    internal sealed class SaveWrite(SavePoint? point = null, long? expectedReloads = null)
+    {
+        internal SavePoint? Point = point;
+        internal string? Checkpoint;
+        internal readonly long? ExpectedReloads = expectedReloads;
+    }
+    private sealed record Origin(bool Loaded, string? Checkpoint = null, SavePoint? Parent = null,
+        SaveWrite? Rewrite = null);
     private sealed class ReadScope { internal Origin? Origin; }
     [ThreadStatic] private static ReadScope? _reading;
-    private static readonly AsyncLocal<SavePoint?> Writing = new();
+    private static readonly AsyncLocal<SaveWrite?> Writing = new();
     private readonly ConditionalWeakTable<SerializableRun, SavePoint> _snapshots = new();
     private readonly ConditionalWeakTable<SerializableRun, Origin> _loads = new();
     private readonly ConditionalWeakTable<RunState, Origin> _origins = new();
-    private Origin? _lastWrite;
+    private SaveWrite? _lastWrite;
     private Branch? _branch;
     private WeakReference<RunState>? _run;
     private static readonly System.Reflection.FieldInfo? StartTime =
@@ -133,9 +143,16 @@ internal sealed class RunJournal : IDisposable
     private static void NewRun(RunState __0) =>
         Observe(o => o._origins.AddOrUpdate(__0, new Origin(false)));
 
-    private static void LoadRun(RunState __0, SerializableRun __1) =>
-        Observe(o => o._origins.AddOrUpdate(__0,
-            o._loads.TryGetValue(__1, out var origin) ? origin : new Origin(true)));
+    private static void LoadRun(RunState __0, SerializableRun __1) => Observe(o =>
+    {
+        if (!o._loads.TryGetValue(__1, out var origin)) origin = new Origin(true);
+        else if (origin.Checkpoint != null)
+        {
+            origin = origin with { Rewrite = new SaveWrite(expectedReloads: __1.NumReloads + 1L) };
+            o._loads.AddOrUpdate(__1, origin);
+        }
+        o._origins.AddOrUpdate(__0, origin);
+    });
 
     private static void Launch(RunManager __instance) => Observe(o =>
     {
@@ -162,7 +179,15 @@ internal sealed class RunJournal : IDisposable
         var parent = origin.Parent;
         if (parent?.Branch.Seed != branch.Seed || parent.Branch.Start != start) parent = null;
         o.Emit(branch, origin.Loaded ? "load" : "start", run.CurrentActIndex, run.TotalFloor,
-            new { checkpoint = origin.Checkpoint, parentStream = parent?.Branch.Stream, through = parent?.Through });
+            new { checkpoint = origin.Checkpoint, parentStream = parent?.Branch.Stream,
+                through = parent?.Through, tracksReloadWrites = true });
+        if (origin.Rewrite is { } rewrite)
+        {
+            // Reopening the rewritten save keeps the load itself but none
+            // of the play that follows it, even when the write finishes late.
+            rewrite.Point = new SavePoint(branch, branch.Sequence, run.CurrentActIndex, run.TotalFloor);
+            if (rewrite.Checkpoint != null) o.EmitSave(rewrite.Point, rewrite.Checkpoint);
+        }
     });
 
     private static void EndRun(RunHistory __0) => Observe(o =>
@@ -175,34 +200,43 @@ internal sealed class RunJournal : IDisposable
     });
 
     // Associate the cut with ToSave, never with the later time at which the
-    // asynchronous write finishes. Keep only immutable metadata in the scope.
+    // asynchronous write finishes. The scope never retains a game object.
     private static void Snapshot(SerializableRun __result) => Observe(o =>
     {
         if (o.Current(out var b, out var run))
             o._snapshots.AddOrUpdate(__result, new SavePoint(b, b.Sequence, run.CurrentActIndex, run.TotalFloor));
     });
 
-    private static void BeginSave(SerializableRun __0, bool __1, out SavePoint? __state)
+    private static void BeginSave(SerializableRun __0, bool __1, out SaveWrite? __state)
     {
         __state = Writing.Value;
         Writing.Value = null;
         if (!__1) Observe(o =>
         {
-            if (o._snapshots.TryGetValue(__0, out var point)) Writing.Value = point;
+            if (o._snapshots.TryGetValue(__0, out var point)) Writing.Value = new SaveWrite(point);
+            else if (o._loads.TryGetValue(__0, out var origin) && origin.Rewrite is { Point: null } rewrite
+                     && __0.NumReloads == rewrite.ExpectedReloads)
+            {
+                o._loads.Remove(__0);
+                Writing.Value = rewrite;
+            }
         });
     }
 
-    private static void EndSave(SavePoint? __state) => Writing.Value = __state;
-    internal static SavePoint? CurrentSave => Writing.Value;
+    private static void EndSave(SaveWrite? __state) => Writing.Value = __state;
+    internal static SaveWrite? CurrentSave => Writing.Value;
+
+    private void EmitSave(SavePoint point, string checkpoint) =>
+        Emit(point.Branch, "save", point.Act, point.Floor, new { checkpoint, through = point.Through });
 
     // Called by ReplayCheckpointRecorder only after actual successful writes.
-    internal static void Saved(SavePoint? point, byte[] bytes) => Observe(o =>
+    internal static void Saved(SaveWrite? write, byte[] bytes) => Observe(o =>
     {
         o._lastWrite = null;
-        if (point == null || point.Branch.Ended) return;
-        string checkpoint = Convert.ToHexString(SHA256.HashData(bytes));
-        o.Emit(point.Branch, "save", point.Act, point.Floor, new { checkpoint, through = point.Through });
-        o._lastWrite = new Origin(true, checkpoint, point);
+        if (write == null || write.Point?.Branch.Ended == true || write.Checkpoint != null) return;
+        write.Checkpoint = Convert.ToHexString(SHA256.HashData(bytes));
+        if (write.Point != null) o.EmitSave(write.Point, write.Checkpoint);
+        o._lastWrite = write;
     });
 
     // LoadRunSave also runs for menu probes. Bind the exact read (including
@@ -222,8 +256,8 @@ internal sealed class RunJournal : IDisposable
             bool main = name.Equals("current_run.save", StringComparison.OrdinalIgnoreCase);
             if (!main && !name.Equals("current_run.save.backup", StringComparison.OrdinalIgnoreCase)) return;
             string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(__result)));
-            scope.Origin = main && o._lastWrite?.Checkpoint == hash
-                ? o._lastWrite : new Origin(true, hash);
+            scope.Origin = new Origin(true, hash,
+                main && o._lastWrite?.Checkpoint == hash ? o._lastWrite.Point : null);
         });
     }
 

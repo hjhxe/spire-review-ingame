@@ -59,8 +59,8 @@ def verify_coverage(ledger, rows):
                      else {act["verb"].upper()})
             if (row.get("decision_verb") not in verbs or row.get("pwin") is None or row.get("incomplete_group")
                     or (row.get("serial") and (row.get("session"), row["serial"]) != ref)
-                    or bool(row.get("reconstructed")) != (shared or not row.get("serial"))
-                    or not row.get("serial") and row.get("live_result")):
+                    or (shared or not row.get("serial")) and not row.get("reconstructed")
+                    or row.get("reconstructed") and row.get("live_result")):
                 errors.append(f"{label} 的实战来源、动作、估值或补算标记不符")
                 continue
             covered += 1

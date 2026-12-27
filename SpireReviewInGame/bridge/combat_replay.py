@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 import combat_actions
+import combat_diagnostics
 import review
 import room_replay
 
@@ -454,7 +455,7 @@ def verify_baseline(
     frames_root: Path | None = None,
     require_l3_match: bool = True,
 ) -> dict:
-    """Unified 3-tier baseline gate required before any combat takeover or per-turn diff."""
+    """Verify the game log. Strict Advisor comparisons are for the offline verifier only."""
     if not isinstance(baseline, dict):
         return {"ok": False, "error": "baseline returned empty response", "l3": None}
     if baseline.get("abort"):
@@ -469,11 +470,15 @@ def verify_baseline(
 
     rec_steps = int(baseline.get("stepsRecorded") or 0)
     cons_steps = int(baseline.get("stepsConsumed") or 0)
-    if cons_steps < rec_steps:
+    if baseline.get("stepMismatches"):
+        return {"ok": False, "error": "战斗操作与游戏重放不符", "l3": None}
+    if cons_steps != rec_steps:
         return {"ok": False, "error": f"unconsumed recorded actions ({cons_steps}/{rec_steps})", "l3": None}
 
     end_relic_verified = False
     if attempt is not None:
+        if attempt.get("actions") and len(attempt["actions"]) != rec_steps:
+            return {"ok": False, "error": "战斗重放的操作数与记录不符", "l3": None}
         if bool(baseline.get("combatWon")) != bool(attempt.get("won")):
             return {
                 "ok": False,
@@ -484,7 +489,7 @@ def verify_baseline(
         rec_hp = end_rec.get("hp")
         final_snap = baseline.get("finalSnapshot") or {}
         host_hp = final_snap.get("hp")
-        if rec_hp is not None and host_hp is not None and int(host_hp) != int(rec_hp):
+        if rec_hp is not None and (host_hp is None or int(host_hp) != int(rec_hp)):
             return {
                 "ok": False,
                 "error": f"L2 final HP mismatch: host_hp={host_hp} != rec_hp={rec_hp}",
@@ -503,15 +508,25 @@ def verify_baseline(
         if b_sess and b_ser > 0:
             stale_begin_key = (b_sess, b_ser)
 
-    l3 = verify_frame_digests(
-        baseline.get("frameDigests") or [],
-        frames_root,
-        baseline.get("stepFrames"),
-        end_relic_verified=end_relic_verified,
-        stale_begin_key=stale_begin_key,
-        required=_required_queue_frames(attempt),
-        files=(attempt or {}).get("_frame_files"),
-    )
+    try:
+        l3 = verify_frame_digests(
+            baseline.get("frameDigests") or [],
+            frames_root,
+            baseline.get("stepFrames"),
+            end_relic_verified=end_relic_verified,
+            stale_begin_key=stale_begin_key,
+            required=_required_queue_frames(attempt),
+            files=(attempt or {}).get("_frame_files"),
+        )
+    except Exception as exc:
+        if require_l3_match:
+            raise
+        l3 = {"mismatched": [{"reason": f"快照比对失败（{type(exc).__name__}）"}]}
+    if not require_l3_match:
+        for diff in l3["mismatched"]:
+            combat_diagnostics.record(attempt, "整场重放", [diff.get("seq")],
+                                      diff.get("reason", "实战快照与重放局面不同"), "沿用重放局面",
+                                      serial=diff.get("serial"))
     if require_l3_match and l3["mismatched"]:
         first = l3["mismatched"][0]
         if first.get("reason"):

@@ -226,6 +226,7 @@ internal sealed class CombatReviewPanel : IDisposable
             };
             start.Environment["PYTHONUTF8"] = "1";
             start.Environment["PYTHONIOENCODING"] = "utf-8";
+            AdvisorModelPaths.Apply(start);
             start.ArgumentList.Add("-B");
             start.ArgumentList.Add("-X");
             start.ArgumentList.Add("utf8");

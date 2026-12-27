@@ -156,29 +156,29 @@ class RelicHistoryTests(unittest.TestCase):
 class LedgerTests(unittest.TestCase):
     def setUp(self):
         self.old = observed(7, id="old:7", session="old")
-        self.live = observed(8)
+        self.live = observed(8, _chosen_index=0)
         self.actions = [action(1, 0), action(2, 0), action(3, 8, "play_card")]
         self.attempt = attempt(self.actions)
         self.ledger = {4: [dict(attempt="previous", actions=[]), self.attempt]}
         self.rows = [self.old, self.live]
         self.plan = next(cs._plans(self.ledger, self.rows, None))
-        self.frames = [NS(payload=bytes(64) + bytes([i])) for i in range(3)]
+        self.frames = [NS(payload=b"h"*64 + bytes([i]), n_actions=2) for i in range(3)]
         self.spans = [range(i, i+1) for i in range(3)]
         self.files = {("live", 8): NS(read_bytes=lambda: b"h"*64 + b"\x02")}
-        self.baseline = dict(stepFrames=[{}, {}, {}], finalSnapshot=dict(relicEvidence=dict(digest="end")))
+        self.baseline = dict(stepFrames=[dict(turn=1, action=0)] * 3, finalSnapshot=dict(relicEvidence=dict(digest="end")))
 
     def resolve(self, failure=0):
         def infer(name, seq, serial, model, offset, frames, steps, ctx, *args):
-            self.assertEqual((serial, model, ctx[offset]), (0, "m", seq))
+            self.assertEqual((model, ctx[offset]), ("m", seq))
             if seq == failure:
                 raise ValueError("模型失败")
-            return observed(0, "USE_POTION", id=name, chosen=f"药水{seq}", pwin=.7-seq/10,
+            return observed(serial, self.actions[seq-1]["verb"].upper(), id=name, chosen=f"操作{seq}", pwin=.7-seq/10,
                             reconstructed=True, live_result=False)
 
-        with patch.object(cs.combat_replay, "build_turn_contexts", return_value={0: 1, 1: 2}) as capture, \
+        with patch.object(cs.combat_replay, "build_turn_contexts", return_value={0: 1, 1: 2, 2: 3}) as capture, \
                 patch.object(cs, "_infer_step", side_effect=infer) as calls:
             cs._resolve(self.plan, self.attempt, {}, list(self.plan.gaps()), self.baseline, self.frames,
-                        self.spans, self.files, {"live": NS()}, NS(engine=None), None, "unit", lambda: None)
+                        self.spans, self.files, {"live": NS()}, NS(engine=None), None, "unit", lambda: None, "m")
         return capture, calls
 
     def test_prefix_after_reload_has_own_ids_keeps_first_real_decision_and_transitions(self):
@@ -216,13 +216,66 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(verify_coverage(ledger, rows[1:])["errors"])
         self.assertEqual(verify_coverage(ledger, rows)["unvalued"], 1)
 
-    def test_anchor_mismatch_prevents_any_inference(self):
+    def test_anchor_mismatch_replaces_stale_value_and_keeps_all_three_actions(self):
         self.files["live", 8] = NS(read_bytes=lambda: b"x"*65)
         capture, calls = self.resolve()
-        capture.assert_not_called()
-        calls.assert_not_called()
-        self.assertIn("实战不一致", self.plan.failures[0])
-        self.assertEqual(set(self.plan.resolved), {2})
+        self.assertEqual(capture.call_args.kwargs["capture_steps"], {0, 1, 2})
+        self.assertEqual(calls.call_count, 3)
+        self.assertFalse(self.plan.failures)
+        self.assertEqual(set(self.plan.resolved), {0, 1, 2})
+        self.assertFalse(self.plan.resolved[2]["live_result"])
+
+    def test_missing_or_unreadable_observations_do_not_prevent_estimates(self):
+        self.files.clear()
+        self.plan = next(cs._plans(self.ledger, [], None))
+        _, calls = self.resolve()
+        self.assertEqual(calls.call_count, 3)
+        self.assertEqual([r["combat_seq"] for r in self.plan.render([])], [1, 2, 3])
+
+    def test_failed_replacement_does_not_keep_an_unrelated_live_estimate(self):
+        self.files.clear()
+        self.resolve(failure=3)
+        self.assertEqual(set(self.plan.resolved), {0, 1})
+        self.assertIsNone(self.plan.render([])[2]["pwin"])
+        self.assertIn("模型失败", self.plan.failures[2])
+
+    def test_last_pick_and_automatic_confirmation_are_one_committed_choice(self):
+        rows = [selection(6, 0, .5, _chosen_index=0),
+                selection(7, 1, .52, "CONFIRM_SELECTION", automatic=True)]
+        act = action(1, 7, "choice_result")
+        fight = attempt([act])
+        plan = combat_ledger.Plan([fight], rows, {})
+        plan.bind()
+        baseline = dict(stepFrames=[dict(action=0, turn=1, substep=0, phase="pick")])
+        files = {("live", 6): NS(read_bytes=lambda: self.frames[0].payload),
+                 ("live", 7): NS(read_bytes=lambda: self.frames[1].payload)}
+        with patch.object(cs, "_infer_step") as infer:
+            cs._resolve(plan, fight, {}, [], baseline, self.frames[:1], self.spans[:1], files,
+                        {"live": NS()}, NS(engine=None), None, "unit", lambda: None, "m")
+        infer.assert_not_called()
+        result = plan.render([])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["serial"], 7)
+        self.assertEqual(result[0]["pwin"], .5)
+        self.assertEqual(result[0]["choice_before_pwin"], .5)
+        self.assertFalse(result[0]["automatic"])
+
+    def test_single_observation_with_different_body_is_reestimated(self):
+        act = action(1, 8, "play_card")
+        fight = attempt([act])
+        plan = combat_ledger.Plan([fight], [self.live], {})
+        plan.bind()
+        self.assertEqual(plan.resolved[0]["pwin"], .4)
+        replayed = observed(8, _chosen_index=0, pwin=.37, reconstructed=True, live_result=False)
+        with patch.object(cs.combat_replay, "build_turn_contexts", return_value={0: {}}), \
+                patch.object(cs, "_infer_step", return_value=replayed) as infer, \
+                patch.object(cs.combat_diagnostics, "record") as note:
+            cs._resolve(plan, fight, {}, [], self.baseline, self.frames, self.spans, self.files,
+                        {"live": NS()}, NS(engine=None), None, "unit", lambda: None, "m")
+        infer.assert_called_once()
+        note.assert_called_once()
+        self.assertEqual(plan.render([])[0]["pwin"], .37)
+        self.assertFalse(plan.failures)
 
     def test_failed_second_inference_does_not_attribute_a_combined_change(self):
         self.resolve(failure=2)
@@ -230,9 +283,9 @@ class LedgerTests(unittest.TestCase):
         rows = self.plan.render(errors)
         self.assertEqual(len(errors), 1)
         self.assertIn("模型失败", errors[0])
-        self.assertEqual([r["pwin"] for r in rows], [None, None, .4])
+        self.assertEqual([r["pwin"] for r in rows], [.6, None, .4])
         retained, _ = review.review_path(rows)
-        self.assertFalse(any("action_after_pwin" in r for r in retained))
+        self.assertTrue(all(r.get("action_after_pwin") is None for r in retained))
 
     def test_missing_middle_and_end_require_evidence(self):
         live = [self.live, observed(10)]
@@ -263,7 +316,7 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(all(not r["top"] and r["pwin"] is None for r in rendered[1:-1]))
         self.assertTrue(errors)
 
-    def test_valid_live_inputs_do_not_start_a_host_and_conflicts_are_rejected(self):
+    def test_without_a_journal_existing_direct_inputs_remain_available(self):
         actions = [action(1, 8)]
         live = observed(8, "USE_POTION", _observed_input={"verb": "USE_POTION", "slot": 0})
         with patch.object(cs.combat_replay, "CombatReplayClient") as client, \

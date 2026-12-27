@@ -28,12 +28,13 @@ internal sealed class DecisionRecorder : IDisposable
     {
         SingleReader = true, AllowSynchronousContinuations = false, FullMode = BoundedChannelFullMode.Wait
     });
-    private readonly string _directory, _models;
+    private readonly string _directory;
+    private readonly string[] _models;
     private readonly Task _writer;
     private readonly Dictionary<string, (DateTime Time, long Length, string Hash)> _modelsSeen = new();
     private int _reported;
 
-    internal DecisionRecorder(string directory, string models)
+    internal DecisionRecorder(string directory, params string[] models)
     {
         _directory = Path.Combine(directory, "decision-results");
         _models = models;
@@ -110,17 +111,30 @@ internal sealed class DecisionRecorder : IDisposable
     {
         if (string.IsNullOrEmpty(name) || Path.GetFileName(name) != name ||
             !name.EndsWith(".pt", StringComparison.OrdinalIgnoreCase)) return null;
-        var file = new FileInfo(Path.Combine(_models, name));
-        if (!file.Exists) return null;
-        var time = file.LastWriteTimeUtc;
-        long size = file.Length;
-        if (_modelsSeen.TryGetValue(name, out var known) && (known.Time != time || known.Length != size))
-            return null;
-        if (known.Hash != null) return known.Hash;
-        using var input = file.OpenRead();
-        var hash = Convert.ToHexString(SHA256.HashData(input));
-        _modelsSeen[name] = (time, size, hash);
-        return hash;
+        // A reply gives only a basename. Different files with that name cannot
+        // be distinguished here. Leave weights empty so Review recomputes it.
+        string? digest = null;
+        foreach (var directory in _models)
+        {
+            var file = new FileInfo(Path.Combine(directory, name));
+            if (!file.Exists || file.Length == 0) continue;
+            var time = file.LastWriteTimeUtc;
+            long size = file.Length;
+            if (_modelsSeen.TryGetValue(file.FullName, out var known))
+            {
+                if (known.Time != time || known.Length != size) return null;
+            }
+            else
+            {
+                using var input = file.OpenRead();
+                var hash = Convert.ToHexString(SHA256.HashData(input));
+                known = (time, size, hash);
+                _modelsSeen[file.FullName] = known;
+            }
+            if (digest != null && digest != known.Hash) return null;
+            digest = known.Hash;
+        }
+        return digest;
     }
 
     private async Task Drain()

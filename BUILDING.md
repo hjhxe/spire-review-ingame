@@ -32,7 +32,7 @@ python .\tools\package_windows.py `
     --dotnet-runtime $runtime
 ```
 
-构建成功后，安装包位于 `dist/SpireReview-InGame-v0.15.0-dev.zip`，同目录生成对应的 `.zip.sha256` 校验文件。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
+构建成功后，安装包位于 `dist/SpireReview-InGame-v0.15.1-dev.zip`，同目录生成对应的 `.zip.sha256` 校验文件。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
 
 打包脚本会校验并收录 `SpireReviewInGame/legacy_0143`。此目录固定为 0.14.3-dev 提交 `013d6f187afd6af6efe48ac748b86eec388f5a99` 的 `SpireReviewInGame/bridge/*.py`，统一行尾并去除文件末尾多余的空行。两代分析器共用一份重放引擎。构建和运行时均无需检出旧分支。
 

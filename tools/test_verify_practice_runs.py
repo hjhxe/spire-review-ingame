@@ -1075,7 +1075,14 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                 "targetSerial": 102, "targetKind": "MAP", "floor": 5, "character": "DEFECT",
                 "prefix": [{"serial": 100, "chosen": 0}, {"serial": 101, "chosen": 0}],
             }
-            with mock.patch("shop_branches.removal_purchase", return_value=True), \
+            # The real shop module imports spire, which these synthetic tests don't need.
+            shop = SimpleNamespace(
+                ITEM_COLUMNS={},
+                removal_purchase=lambda frame, action, vocab: True,
+                shop_source=lambda frame, action: None,
+            )
+            out_json = root / "shop_bad.json"
+            with mock.patch.dict(sys.modules, {"shop_branches": shop}), \
                  mock.patch.object(practice_verify.combat_actions, "unsupported_run_reason", return_value=""), \
                  mock.patch.object(practice_verify.room_replay, "archive_for", return_value=ckpt_dir), \
                  mock.patch.object(vpr.review, "find_sessions", return_value=[sess_dir]), \
@@ -1092,8 +1099,12 @@ class VerifyPracticeRunsTests(unittest.TestCase):
                  ]), \
                  mock.patch.object(practice_verify.practice_spec, "build_practice_spec", side_effect=[spec_shop, spec_map_bad]), \
                  mock.patch.object(practice_verify.practice_advisor, "extract_floor_prefix", side_effect=[(p100, None), (p102, None)]):
-                rc = vpr.run_cli(["--run", str(run_path)], backend=_Backend())
+                rc = vpr.run_cli(["--run", str(run_path), "--out", str(out_json)], backend=_Backend())
             self.assertEqual(rc, 1)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["unexpectedErrors"], [])
+            self.assertEqual(rep["invariantFailed"], {"MAP": 1})
+            self.assertIn("subUpgrade", rep["invariantErrors"][0])
 
     def test_auto_gold_reward_claims_included_in_room_history_and_pass(self):
         with tempfile.TemporaryDirectory() as td:

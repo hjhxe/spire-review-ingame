@@ -1,9 +1,7 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
-using System.Threading.Tasks;
 using Godot;
 
 namespace SpireReviewInGame;
@@ -15,12 +13,8 @@ internal sealed partial class ReviewView
     private RatingAxis _decisionAxis = null!, _combatAxis = null!, _luckAxis = null!;
     private Label _playerKey = null!, _aiKey = null!;
     private Label _decisionStatus = null!, _battleStatus = null!;
-    private Button _targetAction = null!;
     private RunRating? _decisions, _aiDecisions, _combat, _luck;
-    private Task<Report>? _targetJob;
-    private bool _stoppingTargets;
     private bool _ratingBusy;
-    private readonly HashSet<(string Path, string SavedAt)> _requestedTargets = new();
 
     private static string RatingNumber(double? score) =>
         score?.ToString("0.0", CultureInfo.InvariantCulture) ?? "—";
@@ -55,29 +49,34 @@ internal sealed partial class ReviewView
         _combatAxis = Axis("战斗");
         _luckAxis = Axis("运气");
         _radar.Draw += DrawRatingRadar;
-        _radar.Resized += LayoutRating;
 
-        var sidebar = MountAchievements(row);
-        _decisionStatus = Label("", 14, Mark, wrap: true);
-        _battleStatus = Label("", 14, Mark, wrap: true);
+        MountAchievements(row);
+        // Keep progress in the free corner outside the radar ring.
+        var progress = Vertical(_radar, 4);
+        progress.AnchorLeft = .69f;
+        progress.AnchorRight = 1;
+        progress.GrowHorizontal = Control.GrowDirection.Begin;
+        progress.MouseFilter = Control.MouseFilterEnum.Ignore;
+        _decisionStatus = Label("", 13, Mark, wrap: true);
+        _battleStatus = Label("", 13, Mark, wrap: true);
         foreach (var status in new[] { _decisionStatus, _battleStatus })
         {
             status.MouseFilter = Control.MouseFilterEnum.Pass;
-            sidebar.AddChild(status);
+            status.HorizontalAlignment = HorizontalAlignment.Right;
+            progress.AddChild(status);
         }
-        _targetAction = Pick(sidebar, "继续分析全部选牌", () =>
+        _radar.Resized += () =>
         {
-            if (_targetJob != null && _targetJob == _reportTask && _analysisRun?.Path == _reviewedRun)
-            {
-                _stoppingTargets = true;
-                _worker.CancelAnalysis();
-                _dirty = true;
-            }
-            else if (_reviewedRun != null && _report != null)
-                _requestedTargets.Remove((_reviewedRun, _report.SavedAt));
-        });
-        _targetAction.SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin;
-        _targetAction.Hide();
+            float scale = RatingScale(_radar.Size.X / 518, _radar.Size.Y);
+            int Px(int n) => Mathf.RoundToInt(n * scale);
+            progress.OffsetRight = -Px(12);
+            progress.OffsetTop = Px(10);
+            // Keep progress close to the analysis text above the tabs on wide screens.
+            int statusSize = Math.Min(Px(13), _backgroundStatus.GetThemeFontSize("font_size") + 1);
+            _decisionStatus.AddThemeFontSizeOverride("font_size", statusSize);
+            _battleStatus.AddThemeFontSizeOverride("font_size", statusSize);
+            LayoutRating();
+        };
 
         Label Caption(string text, Color color, string hint = "", bool interactive = true)
         {
@@ -100,45 +99,20 @@ internal sealed partial class ReviewView
     private void TickRating()
     {
         if (_tab != Tab.Rating || !_overlay.Visible || _report == null || _reviewedRun == null) return;
-        // Use the normal cancellable analysis slot. A failed or cancelled batch
-        // must never restart on its own on the next frame or on a tab switch.
-        if (_decisions?.Pending > 0 && CanExpandTargets() &&
-            _requestedTargets.Add((_reviewedRun, _report.SavedAt)))
-        {
-            StartDeepAnalysis(ReviewWorker.AllTargets);
-            _targetJob = _reportTask;
-            _stoppingTargets = false;
-        }
         if (_dirty || _ratingBusy != (_reportTask != null))
             RenderRating();
     }
-
-    private bool CanExpandTargets() =>
-        _report is { Original: false, SavedAt.Length: > 0 } && SelectedRun?.Path == _reviewedRun &&
-        _reportTask == null && _listTask == null && _readTask == null && !_analysisBlocked &&
-        _pendingAnalysis == null;
 
     private void RenderRating()
     {
         _dirty = false;
         _ratingBusy = _reportTask != null;
-        if (_targetJob != _reportTask) _targetJob = null;
-        _targetAction.Hide();
         _decisions = _aiDecisions = _combat = _luck = null;
         if (_report == null || _reviewedRun is not { } path) return;
         bool current = _analysisRun?.Path == path;
         bool preview = current && !_deepAnalysis && _report.SavedAt.Length == 0;
         _decisions = RunRating.Decisions(_report);
         string decisionState = preview ? "正在分析本局" : "";
-        if (!preview && _decisions.Pending > 0)
-        {
-            bool active = current && _targetJob != null;
-            _targetAction.Visible = active || CanExpandTargets() && _requestedTargets.Contains((path, _report.SavedAt));
-            _targetAction.Disabled = active && (_stoppingTargets || _pendingAnalysis != null);
-            _targetAction.Text = active ? _targetAction.Disabled ? "正在停止…" : "停止补算选牌" : "重新补算选牌";
-            decisionState = _report.Original || _report.SavedAt.Length == 0 ? "重新分析本局后可补全选牌" :
-                current ? "正在分析选牌" : $"还有 {_decisions.Pending} 次选牌待分析";
-        }
         _aiDecisions = RunRating.Decisions(_report, aiFirst: true);
         _combat = RunRating.Combat(Battles(_report), Lookup);
         _luck = RunRating.Luck(_report, Lookup);
@@ -155,7 +129,7 @@ internal sealed partial class ReviewView
         _luckAxis.Show(_luck.Score, _luck.Score, luckHint, luckHint);
 
         if (decisionState.Length > 0 && _decisions.Count > 0)
-            decisionState = "决策暂计  ·  " + decisionState;
+            decisionState = "决策暂计\n" + decisionState;
         _decisionStatus.Text = _decisionStatus.TooltipText = decisionState;
         _decisionStatus.Visible = decisionState.Length > 0;
 
@@ -169,7 +143,7 @@ internal sealed partial class ReviewView
         _battleStatus.Visible = state.Length > 0;
         _battleStatus.TooltipText = $"等待 {_combat.Pending} 场战斗结果，涉及 {_luck.Pending} 个运气节点。";
         var earned = preview ? RunAchievements.None : RunRating.Earned(_report, _decisions, _aiDecisions, _combat, _luck);
-        ShowAchievements(path, earned, preview || _decisions.Pending > 0 || _combat.Pending > 0 || _luck.Pending > 0);
+        ShowAchievements(path, earned);
         LayoutRating();
 
         (JsonElement, string?) Lookup(int floor)

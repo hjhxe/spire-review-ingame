@@ -13,6 +13,10 @@ internal sealed class CombatCapacity
     private Sample _previous;
     private long _last;
     private int _busySamples;
+    private const int StartMiB = 2048;
+    private const int PollMs = 1000;
+    private long? _lastProbe, _healthySince;
+    private Sample _probe;
 
     public CombatCapacity(Func<Sample>? read = null, Func<long>? clock = null)
     {
@@ -25,10 +29,10 @@ internal sealed class CombatCapacity
     public Limit Check(bool starting)
     {
         long now = _clock();
-        if (!starting && now - _last < 1000) return Limit.None;
+        if (!starting && now - _last < PollMs) return Limit.None;
         var value = _read();
         if (value.FreeMiB < 0) return Limit.Unknown;
-        if (value.FreeMiB < (starting ? 2048 : 1024)) return Limit.Memory;
+        if (value.FreeMiB < (starting ? StartMiB : 1024)) return Limit.Memory;
 
         long total = value.Total - _previous.Total;
         long idle = value.Idle - _previous.Idle;
@@ -37,6 +41,27 @@ internal sealed class CombatCapacity
         _previous = value;
         _last = now;
         return _busySamples >= 5 ? Limit.Cpu : Limit.None;
+    }
+
+    internal void ResetRecovery() => _lastProbe = _healthySince = null;
+
+    // Sample only while the queue can use another worker. Never count a pause,
+    // a stalled UI thread or an unreadable CPU interval as healthy time.
+    internal bool ReadyToRetry()
+    {
+        long now = _clock();
+        if (_lastProbe is long last && now - last < PollMs) return false;
+        var sample = _read();
+        long total = sample.Total - _probe.Total;
+        long idle = sample.Idle - _probe.Idle;
+        if (sample.FreeMiB < StartMiB)
+            _healthySince = null;
+        else if (_healthySince == null || now - _lastProbe > 2 * PollMs ||
+                 total <= 0 || idle <= total / 20 || idle > total)
+            _healthySince = now;
+        _probe = sample;
+        _lastProbe = now;
+        return _healthySince is long since && now - since >= 5000;
     }
 
     [StructLayout(LayoutKind.Sequential)]

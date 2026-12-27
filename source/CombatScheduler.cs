@@ -12,9 +12,17 @@ internal sealed class CombatScheduler : IDisposable
     private readonly Dictionary<int, CombatReviewPanel> _owners = new();
     private string? _path;
     private bool _parallel;
+    private CombatCapacity.Limit _limit;
+    private bool _retried;
 
     public event Action<string, int, int, JsonElement, string>? Finished;
-    public string LimitReason { get; private set; } = "";
+    public string LimitReason => _limit switch
+    {
+        CombatCapacity.Limit.Memory => "内存不足",
+        CombatCapacity.Limit.Cpu => "CPU 持续繁忙",
+        CombatCapacity.Limit.Unknown => "无法读取系统负载",
+        _ => LimitDetail.Length == 0 ? "" : "战斗进程中断"
+    };
     public string LimitDetail { get; private set; } = "";
     public bool Parallel
     {
@@ -23,8 +31,7 @@ internal sealed class CombatScheduler : IDisposable
         {
             if (_parallel == value) return;
             _parallel = value;
-            _owners.Clear();
-            LimitReason = LimitDetail = "";
+            ResetParallelism();
             if (!value) RetireSecondIfIdle();
         }
     }
@@ -40,7 +47,7 @@ internal sealed class CombatScheduler : IDisposable
         // pick up the unfinished work on the primary, whose errors remain visible.
         _second.AutomaticWorkerLost += reason =>
         {
-            LimitReason = "战斗进程中断";
+            _limit = CombatCapacity.Limit.None;
             LimitDetail = reason;
         };
     }
@@ -50,7 +57,34 @@ internal sealed class CombatScheduler : IDisposable
         if (_path == path) Finished?.Invoke(path, floor, start, data, error);
     }
 
-    private bool AllowSecond => Parallel && LimitReason.Length == 0;
+    private void ResetParallelism()
+    {
+        _owners.Clear();
+        _limit = CombatCapacity.Limit.None;
+        LimitDetail = "";
+        _retried = false;
+        _capacity.ResetRecovery();
+    }
+
+    private bool AllowSecond => Parallel && _limit == CombatCapacity.Limit.None && LimitDetail.Length == 0;
+    public bool WaitingForMemory => Parallel && _limit == CombatCapacity.Limit.Memory && !_retried;
+    public bool Unassigned(int floor) => _primary.ActiveFloor != floor && _second.ActiveFloor != floor &&
+        (!_owners.TryGetValue(floor, out var worker) || !worker.HasWorker);
+
+    public void CheckRecovery(bool hasWork)
+    {
+        if (!WaitingForMemory) return;
+        if (!hasWork || ManualBusy || ReadingCaches || _second.Busy || _second.HasWorker)
+        {
+            _capacity.ResetRecovery();
+            return;
+        }
+        if (!_capacity.ReadyToRetry()) return;
+        // Keep the primary's warm battles pinned. TrySchedule still checks
+        // admission just before starting the extra worker.
+        _retried = true;
+        _limit = CombatCapacity.Limit.None;
+    }
     public bool Busy => _primary.Busy || _second.Busy;
     public bool ManualBusy => _primary.ManualBusy || _second.ManualBusy;
     public bool Automatic => Busy && !ManualBusy;
@@ -73,8 +107,7 @@ internal sealed class CombatScheduler : IDisposable
         if (_path != path)
         {
             _path = path;
-            _owners.Clear();
-            LimitReason = LimitDetail = "";
+            ResetParallelism();
         }
         _primary.DropOtherRun(path);
         _second.DropOtherRun(path);
@@ -89,21 +122,9 @@ internal sealed class CombatScheduler : IDisposable
 
     private void CheckCapacity(bool starting)
     {
-        switch (_capacity.Check(starting))
-        {
-            case CombatCapacity.Limit.Memory:
-                LimitReason = "内存不足";
-                // Under memory pressure stop the extra automatic job promptly.
-                // It remains pending in the view. Never cancel a manual request.
-                _second.StopAutomatic();
-                break;
-            case CombatCapacity.Limit.Cpu:
-                LimitReason = "CPU 持续繁忙";
-                break;
-            case CombatCapacity.Limit.Unknown:
-                LimitReason = "无法读取系统负载";
-                break;
-        }
+        _limit = _capacity.Check(starting);
+        // The view keeps interrupted work pending. Never cancel a manual request.
+        if (_limit == CombatCapacity.Limit.Memory) _second.StopAutomatic();
     }
 
     private void RetireSecondIfIdle()

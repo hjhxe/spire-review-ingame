@@ -13,6 +13,7 @@ internal enum RunAchievements { None = 0, Decisions = 1, Combat = 2, BadLuck = 4
 internal sealed partial class RunRating
 {
     public const int CombatBaseline = 100;
+    public const int ComebackThresholdPercent = 30;
     private const double Tolerance = 0.2;
     private readonly Dictionary<string, int> _excluded = new();
     private readonly List<double> _values = new();
@@ -26,14 +27,14 @@ internal sealed partial class RunRating
         RunRating combat, RunRating luck)
     {
         var earned = RunAchievements.None;
-        if (decisions.Pending == 0 && aiDecisions.Pending == 0 && decisions.Score > aiDecisions.Score)
+        if (decisions.Score > aiDecisions.Score)
             earned |= RunAchievements.Decisions;
         if (combat.Pending == 0 && combat.Score > CombatBaseline)
             earned |= RunAchievements.Combat;
         if (luck.Pending == 0 && luck.Score < 30)
             earned |= RunAchievements.BadLuck;
         // Only use the player's plotted path, never a hypothetical choice or the AI replay.
-        if (report.Result == "通关" && report.Points.Any(p => p.Pwin is >= 0 and < .5))
+        if (report.Result == "通关" && report.Points.Any(p => p.Pwin is >= 0 and < ComebackThresholdPercent / 100.0))
             earned |= RunAchievements.Comeback;
         return earned;
     }
@@ -115,15 +116,14 @@ internal sealed partial class RunRating
         {
             rating.Total++;
             bool targetsOnly = campfires.Contains(p);
-            // Unplayed branches cannot contribute a loss, spread or pending target here.
+            // Linked campfire actions only compare cards within the played operation.
             var options = targetsOnly ? p.ChoiceResults.Where(c => c.Played).ToList() : p.ChoiceResults;
             if (targetsOnly && options is [{ TargetCount: 0, Targets.Count: 0 }])
                 rating.Skip("连续火堆操作，顺序不计分");
-            else if (options.Any(c => c.TargetCount > c.Targets.Count))
-                rating.Skip("待分析全部选牌", pending: true);
             else if (p.Pwin is not (>= 0 and <= 1) || p.ReviewBefore is not (>= 0 and <= 1)
                      || options.Count(c => c.Played) != 1 || options.Any(c => c.Win is not (>= 0 and <= 1)
-                         || c.Targets.Count != c.TargetCount || c.Targets.Any(t => t.Win is not (>= 0 and <= 1))))
+                         || (c.Targets.Count != c.TargetCount && !c.ValidTargets)
+                         || c.Targets.Any(t => t.Win is not (>= 0 and <= 1))))
                 rating.Skip("估值未核实");
             else if (DecisionLoss(p, targetsOnly, aiFirst) is not { } loss)
                 rating.Skip("选项优劣未定");
@@ -228,6 +228,7 @@ internal sealed partial class RunRating
             Flag(Field("ok")) != true || Field("mode").ToString() != "takeover" ||
             Int(Field("floor")) != point.Floor || Int(Field("fromTurn")) != 1 || Int(Field("maxTurns")) != 0 ||
             Flag(Field("modelEnded")) != true || string.IsNullOrEmpty(point.Model) || Field("model").ToString() != point.Model ||
+            (!string.IsNullOrEmpty(point.ModelHash) && Field("modelHash").ToString() != point.ModelHash) ||
             Flag(Field("playerWon")) is not bool won || Flag(Field("modelWon")) is not bool aiWon ||
             Int(Field("playerFinalHp")) is not int hp || hp != point.Hp || hp != battle.Actual ||
             Int(Field("modelFinalHp")) is not int aiHp || won != (hp > 0) || aiWon != (aiHp > 0))

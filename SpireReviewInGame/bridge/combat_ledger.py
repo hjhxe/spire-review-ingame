@@ -181,14 +181,17 @@ class Plan:
         counts = Counter(map(key, self.source))
         self.anchors = {key(r): r for r in self.source if counts[key(r)] == 1}
         self.auxiliary = {}
+        self.consumed = set()
         self.invalid = any(a.get("seq") != i or a.get("floor") != self.floor
                            or a.get("attempt") != attempt["attempt"] for i, a in enumerate(actions, 1))
         if self.invalid:
             self.failures = dict.fromkeys(range(len(actions)), "战斗操作序号缺失或重复")
         elif (any(a["session"] != session for a in refs)
               or any(a["serial"] > b["serial"] for a, b in zip(refs, refs[1:]))):
-            self.invalid = True
-            self.failures = dict.fromkeys(range(len(actions)), "战斗录制会话或画面顺序不一致")
+            # Inconsistent observation pointers cannot invalidate ordered game commits.
+            # Do not reuse those observations or insert auxiliary clicks from another session.
+            self.anchors.clear()
+            self.source.clear()
 
     def bind(self):
         """Reserve all direct observations before asking the host for any missing inputs."""
@@ -241,7 +244,7 @@ class Plan:
     def render(self, errors, *, preview=False):
         # A picker can have edits/confirmations in addition to its single committed
         # result. Keep those observations, but do not count them as ledger actions.
-        extra = iter(r for r in self.source if key(r) not in self.by_key)
+        extra = iter(r for r in self.source if key(r) not in self.by_key and r["id"] not in self.consumed)
         pending = next(extra, None)
         rows = []
         missing = defaultdict(list)

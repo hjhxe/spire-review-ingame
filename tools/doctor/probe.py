@@ -59,17 +59,21 @@ def models():
         return
     sys.path.insert(0, str(root))
     emit("stage", "advisor")
-    from infer import AdvisorEngine
+    from infer import AdvisorEngine, discover_character_ckpts
     import torch
     torch.set_num_threads(2)
     emit("server", "ok")
-    files = sorted(Path(cfg["models"]).glob("*.pt"))
+    dirs = [Path(d) for d in cfg["dirs"]]
+    empty = [p for d in dirs for p in d.glob("*.pt") if p.is_file() and not p.stat().st_size]
+    selected = discover_character_ckpts(dirs[0], extra_models_dirs=dirs[1:], exclude=empty)
     for role in cfg["roles"]:
-        emit("stage", role)
-        path = next((p for p in files if p.name.upper().startswith(role + "-")), None)
+        emit("found" + role, int(role in selected))
+    emit("discovery", "ok")
+    for role in cfg["roles"]:
+        path = selected.get(role)
         if not path:
-            emit(role, "missing")
             continue
+        emit("stage", role)
         try:
             # Explicit manual selection: a fallback to a different checkpoint is not a pass.
             engine = AdvisorEngine(path, device="cpu", vocab_dir=advisor / "vocab",

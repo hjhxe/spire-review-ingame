@@ -2,14 +2,8 @@
 import hashlib
 import json
 import math
-from functools import lru_cache
-from pathlib import Path
 
-
-@lru_cache(maxsize=16)
-def _weight_hash(path, mtime, size):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest().upper()
+from advisor_models import weight_hash
 
 
 def _prob(value):
@@ -61,8 +55,7 @@ class Results:
                 or entry.get("sha") != hashlib.sha256(frame.payload).hexdigest().upper()):
             return None
         try:
-            stat = checkpoint.stat()
-            if entry.get("weights") != _weight_hash(checkpoint, stat.st_mtime_ns, stat.st_size):
+            if entry.get("weights") != weight_hash(checkpoint).upper():
                 return None
         except OSError:
             return None

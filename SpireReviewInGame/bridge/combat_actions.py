@@ -18,19 +18,33 @@ def unsupported_run_reason(run: dict) -> str:
     if not isinstance(run, dict):
         return ""
     players = run.get("players") or []
+    if not isinstance(players, list):
+        return "对局的玩家记录异常，无法确认单人模式。"
     if len(players) > 1:
         return "当前模型仅支持单人标准模式，暂不支持多人联机对局。"
     mode = str(run.get("game_mode") or "standard").strip().lower()
-    modifiers = [m for m in (run.get("modifiers") or []) if m]
-    ascension = run.get("ascension")
-    is_custom = bool(run.get("custom"))
     if mode and mode != "standard":
         label = _MODE_LABELS.get(mode, mode)
         return f"当前模型仅支持单人标准模式，暂不支持 {label} 对局。"
+    modifiers = run.get("modifiers", [])
+    if not isinstance(modifiers, list):
+        return "对局的词条记录异常，无法确认是否有额外词条。"
     if modifiers:
         return f"当前模型不支持带自定义词条的对局（共 {len(modifiers)} 项词条）。"
-    if is_custom and ascension != 10:
-        return "当前模型仅支持无词条标准对局或 A10 自定义种子对局。"
+    # Current histories record the lobby separately from the selected game mode.
+    if run.get("is_custom_game") is True:
+        if (not run.get("game_mode") or mode != "standard" or "modifiers" not in run
+                or len(players) != 1 or not isinstance(players[0], dict)):
+            return "自定义对局记录不完整，无法确认是单人标准玩法且没有额外词条。"
+        seed, ascension = run.get("seed"), run.get("ascension")
+        if not isinstance(seed, str) or not seed.strip():
+            return "自定义对局缺少种子，无法重放。"
+        if type(ascension) is not int or not 0 <= ascension <= 10:
+            return "自定义对局缺少有效的进阶等级（A0 至 A10）。"
+    elif "is_custom_game" in run and run["is_custom_game"] is not False:
+        return "对局的自定义模式标记异常，无法确认玩法。"
+    elif run.get("custom") and run.get("ascension") != 10:
+        return "旧格式的自定义种子对局仅支持 A10。"
     return ""
 
 

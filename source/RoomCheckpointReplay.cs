@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MegaCrit.Sts2.Core.Entities.Relics;
+using MegaCrit.Sts2.Core.Saves;
 using SpireReview.Protocol;
 using SpireHost.Driver;
 using SpireHost.Obs;
@@ -28,6 +29,19 @@ public static class RoomCheckpointReplay
             {
                 using var request = JsonDocument.Parse(line);
                 var data = request.RootElement;
+                if (data.TryGetProperty("reloadSource", out var original))
+                {
+                    // Mirror IncrementNumReloads + SaveRun in memory. Use the
+                    // game's converters, including defaults on deserialization.
+                    var info = JsonSerializationUtility.GetTypeInfo<SerializableRun>();
+                    var copy = JsonSerializer.Deserialize(original.GetBytesFromBase64(), info)
+                        ?? throw new InvalidDataException("Empty reload checkpoint.");
+                    copy.NumReloads = checked(copy.NumReloads + 1);
+                    var bytes = JsonSerializer.SerializeToUtf8Bytes(copy, info);
+                    var reloadHash = Convert.ToHexString(SHA256.HashData(bytes));
+                    output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { reloadHash }));
+                    continue;
+                }
                 var source = data.GetProperty("save").GetString()!;
                 melted.Disabled = data.GetProperty("disabledMelted").Deserialize<MeltedSlot[]>()!;
                 var counters = data.GetProperty("counterStates").Deserialize<CounterState[]>()!;
@@ -109,7 +123,7 @@ public static class RoomCheckpointReplay
                     }
                     return action;
                 });
-                var spec = new EpisodeSpec { Characters = Array.Empty<string>(), SavedRunJson = File.ReadAllText(source) };
+                var spec = EpisodeSpec.ForReviewCheckpoint(File.ReadAllText(source));
                 var options = new EpisodeOptions { AutoSingle = false, AutoGold = false, AllowAbandon = false,
                     MaxPolicyDecisions = prefix.Length + 2 };
                 var result = session.RunEpisode(spec, policy, options);

@@ -103,7 +103,45 @@ Journal("BeginRead", (object?)null);
 Journal("ReadFile", "current_run.save", Encoding.UTF8.GetString(bytes));
 Journal("ReadResult", result);
 Journal("EndRead", (object?)null);
+Journal("BeginSave", loaded, false, null);
+if (RunJournal.CurrentSave != null) throw new Exception("menu probe became a save");
+Journal("EndSave", (object?)null);
+// IncrementNumReloads writes the same DTO without calling ToSave. The first
+// receipt precedes Launch, the second arrives after the next attempt starts.
+for (int n = 1; n <= 2; n++)
+{
+    Journal("LoadRun", run, loaded);
+    Journal("BeginSave", loaded, false, null);
+    if (RunJournal.CurrentSave != null) throw new Exception("bound unchanged reload count");
+    Journal("EndSave", (object?)null);
+    loaded.NumReloads++;
+    Journal("BeginSave", loaded, true, null);
+    if (RunJournal.CurrentSave != null) throw new Exception("bound multiplayer save");
+    Journal("EndSave", (object?)null);
+    Journal("BeginSave", loaded, false, null);
+    if (RunJournal.CurrentSave == null) throw new Exception("missing reload write");
+    var rewritten = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(bytes)[..^1] + ",\"num_reloads\":" + n + "}");
+    var receipt = new TaskCompletionSource();
+    if (n == 1) receipt.SetResult();
+    Call(typeof(ReplayCheckpointRecorder), "AfterWriteAsync", "current_run.save", rewritten, receipt.Task);
+    Journal("EndSave", (object?)null);
+    Journal("Launch", manager);
+    RunJournal.Combat("abandoned" + n, null);
+    if (n == 2) receipt.SetResult();
+    loaded = Blank<SerializableRun>();
+    loaded.NumReloads = n;
+    Set(result, "SaveData", loaded);
+    Journal("BeginRead", (object?)null);
+    Journal("ReadFile", "current_run.save", Encoding.UTF8.GetString(rewritten));
+    Journal("ReadResult", result);
+    Journal("EndRead", (object?)null);
+}
 Journal("LoadRun", run, loaded);
+loaded.NumReloads++;
+Journal("BeginSave", loaded, false, null);
+Call(typeof(ReplayCheckpointRecorder), "AfterWriteAsync", "current_run.save", bytes,
+    Task.FromCanceled(new CancellationToken(true)));
+Journal("EndSave", (object?)null);
 Journal("Launch", manager);
 RunJournal.Commit(stale, "EVENT", "CHOOSE_OPTION", new { pos=3 });
 RunJournal.Gap("stale", stale);
@@ -201,7 +239,8 @@ def main():
         assert (folder / "recordings" / f"789-{key}.journal").read_text().strip() == "0.15.0"
         events = [json.loads(line) for line in (folder / "run-journal.jsonl").read_bytes().splitlines()]
         assert [e["type"] for e in events] == [
-            "start", "frame", "action", "action", "gap", "save", "load", "combat_begin", "combat_end",
+            "start", "frame", "action", "action", "gap", "save", "load", "save", "combat_begin",
+            "load", "combat_begin", "save", "load", "combat_begin", "combat_end",
             "action", "action", "action", "action", "action", "end"
         ], events
         start, frame, claim, _, gap, save, load, *_ = events
@@ -215,7 +254,12 @@ def main():
         assert save["through"] == load["through"] == 3
         assert save["checkpoint"] == load["checkpoint"] and save["stream"] == load["parentStream"]
         assert save["stream"] != load["stream"] and load["seq"] == 1
-        menu, reroll, pick, menu2, skip = events[9:14]
+        assert all(e["tracksReloadWrites"] for e in events if e["type"] == "load")
+        for saved, reopened in [(events[7], events[9]), (events[11], events[12])]:
+            assert saved["stream"] == reopened["parentStream"]
+            assert saved["through"] == reopened["through"] == 1
+            assert saved["checkpoint"] == reopened["checkpoint"] != save["checkpoint"]
+        menu, reroll, pick, menu2, skip = events[15:20]
         assert menu["kind"] == "REWARD" and menu["id"] == reroll["parent"] == pick["parent"]
         assert reroll["data"]["alternative"] == "REROLL" and reroll["data"]["offers"][0]["id"] == "ORIGINAL"
         assert pick["verb"] == "PICK_OFFER_CARD" and pick["data"]["slot"] == 1
@@ -223,11 +267,11 @@ def main():
         assert skip["verb"] == "SKIP" and menu2["id"] == skip["parent"]
         assert events[-1]["won"] is True
         plan = run_journal.load(folder, dict(seed="TEST", start_time=789, win=True))
-        assert plan.discarded == 1 and plan.reloads == [1] and not plan.unsafe
+        assert plan.discarded == 1 and plan.reloads == [1, 1, 1] and not plan.unsafe
         assert len(plan.actions) == 6 and all(e["kind"] != "EVENT" for e in plan.actions)
         assert plan.attempts[1] == ["final"]
-        assert len(plan.checkpoints(list((folder / "checkpoints").rglob("*.save")))) == 1
-        print("PASS: Harmony, reward positions, reroll/pick/skip, independent states, save cursor, reload, isolation and end")
+        assert len(plan.checkpoints(list((folder / "checkpoints").rglob("*.save")))) == 3
+        print("PASS: Harmony, rewards, save cursor, repeated reloads, early/late/cancelled writes, isolation and end")
 
 
 if __name__ == "__main__":

@@ -32,6 +32,10 @@ for line in sys.stdin:
     if "floors" in msg:
         if path.startswith("dual-"):
             with Path("scans").open("a") as fp: print(path,file=fp)
+        if path in ("takeovers-only","complete"):
+            respond(hits=[data(f,s) for f in msg["floors"] for s in (1,0)
+                          if s==1 or path=="complete"])
+            continue
         respond(hits=[data(2,1),data(2,0)])
         continue
     f=msg["floor"]
@@ -71,11 +75,12 @@ internal class View
         public bool Visible = true;
         public void Hide() => Visible = false;
     }
-    private sealed class Report { public bool Legacy = false; }
+    private sealed class Report { public bool Legacy = false; public int LastFloor = 4; }
     private record Battle(int Floor);
-    private static Battle[] Battles(Report report) => new [] {new Battle(2),new Battle(3),new Battle(4)};
+    private static Battle[] Battles(Report report) =>
+        Enumerable.Range(2,report.LastFloor-1).Select(f=>new Battle(f)).ToArray();
     private static Dictionary<int,int> RecordedFloors(string path,CancellationToken token) =>
-        new(){{2,2},{3,3},{4,4}};
+        new(){{2,2},{3,3},{4,4},{5,5},{6,6}};
     private readonly Label _autoInfo=new(), _overlay=new(), _pause=new();
     private readonly Label _notes=new();
     private static string ReviewHome => Path.Combine(Environment.CurrentDirectory,"settings");
@@ -134,10 +139,12 @@ internal class View
         int pid=first.GetProperty("pid").GetInt32();
         Check(_resultsAB.Values.All(d=>d.GetProperty("pid").GetInt32()==pid && d.GetProperty("label").GetString()=="中文结果"),
             "one worker per report and UTF-8 responses");
-        Check(!panel.Busy && !_resultsAB.ContainsKey(("a",3,0)), "unopened diff not scheduled");
-        _floor=3;
+        Check(panel.Running("a",3,0) && _autoInfo.Text.Contains("2/3") && _pause.Visible,
+            "unopened comparison starts after takeovers and counts toward progress");
         TickReplayQueue(pauseOnReturn:true);
-        Check(_paused && !panel.Busy,"return from practice stays paused");
+        await Until(()=>!panel.Busy,queue:true);
+        Check(_paused && !_resultsAB.ContainsKey(("a",3,0)) && _pause.Visible,
+            "return from practice pauses unfinished background comparisons");
         InLab=false;
         _paused=false;
         _queueDirty=true;
@@ -205,9 +212,9 @@ internal class View
         await Until(()=>received.Count>=3,queue:true);
         Check(received[2]==(4,0) && _reportTask!=null,
             "leaving the battle tab keeps the requested diff ahead of background replays");
-        await Until(()=>received.Count==5,queue:true);
-        Check(received.Skip(3).SequenceEqual(new[]{(3,1),(4,1)}),
-            "automatic replays continue after an early comparison");
+        await Until(()=>received.Count==6,queue:true);
+        Check(received.Skip(3).SequenceEqual(new[]{(3,1),(4,1),(3,0)}),
+            "automatic replays then unopened comparisons continue after an early comparison");
 
         received.Clear();
         _reviewedRun=_run="busy";
@@ -215,8 +222,8 @@ internal class View
         InLab=true;
         TickReplayQueue();
         Check(panel.Running("busy",3,1),"opening a fight does not cancel an active replay");
-        await Until(()=>received.Count==5,queue:true);
-        Check(received.Skip(2).SequenceEqual(new[]{(3,1),(4,0),(4,1)}),
+        await Until(()=>received.Count==6,queue:true);
+        Check(received.Skip(2).SequenceEqual(new[]{(3,1),(4,0),(4,1),(3,0)}),
             "the focused diff runs at the next free slot");
 
         received.Clear();
@@ -231,9 +238,28 @@ internal class View
 
         Select("automatic");
         InLab=false;
-        await Until(()=>received.Count==4,queue:true);
-        Check(received.Skip(2).SequenceEqual(new[]{(3,1),(4,1)}) && _diffRequested.Count==0,
-            "opening a report starts takeovers without queuing unopened comparisons");
+        await Until(()=>received.Count==6,queue:true);
+        Check(received.SequenceEqual(new[]{(2,1),(2,0),(3,1),(4,1),(3,0),(4,0)}) && _diffRequested.Count==0,
+            "without opening any battle, cached hits precede every missing T1 and every missing comparison");
+        Check(!panel.Busy && !_pause.Visible && _autoInfo.Text.Contains("3/3"),
+            "the queue finishes after all independent turns, without later takeovers");
+        Select("takeovers-only");
+        InLab=false;
+        await Until(()=>received.Count==6,queue:true);
+        Check(received.Skip(3).SequenceEqual(new[]{(2,0),(3,0),(4,0)}) && !panel.Busy,
+            "a saved report with only T1 results fills all missing comparisons");
+        Select("complete");
+        InLab=false;
+        await Until(()=>received.Count==6,queue:true);
+        Check(!panel.Busy && !_pause.Visible && received.Distinct().Count()==6,
+            "a fully cached report starts no simulation");
+        LegacyWithReplays("legacy-unopened");
+        InLab=false;
+        _reportTask=null;
+        await Until(()=>_recorded!=null,queue:true);
+        Check(!panel.Busy && !_pause.Visible && DecisionFloors.Count==0,
+            "unopened legacy battles stay on demand");
+        _reportTask=new();
         LegacyWithReplays("legacy");
         TickReplayQueue();
         await Until(()=>_recorded!=null,queue:true);
@@ -284,6 +310,19 @@ internal class View
         Check(Pid(3,0)==Pid(3,1) && Pid(4,0)==Pid(4,1) && Pid(3,0)!=Pid(4,0) &&
             received.Distinct().Count()==6,"distinct processes keep both modes on their own worker");
 
+        Select("dual-background");
+        InLab=false;
+        Hold(3); Hold(4);
+        await Until(()=>panel.Running(_run,3,1) && panel.Running(_run,4,1),queue:true);
+        Release(4);
+        await Until(()=>received.Contains((4,0)),queue:true);
+        Check(panel.Running(_run,3,1) && !received.Contains((3,0)) && Pid(4,0)==Pid(4,1),
+            "an idle worker processes an unopened comparison while the other finishes its T1");
+        Release(3);
+        await Until(()=>received.Count==6,queue:true);
+        Check(Pid(3,0)==Pid(3,1) && Pid(3,0)!=Pid(4,0) && !panel.Busy && received.Distinct().Count()==6,
+            "parallel background analysis completes both modes once per battle without opening any");
+
         Select("dual-stop");
         Hold(3); Hold(4);
         await Until(()=>panel.AutomaticDiff && panel.AutomaticReplay,queue:true);
@@ -292,8 +331,9 @@ internal class View
         Release(3); Release(4);
         await Until(()=>!panel.Busy);
         Check(received.Count==3 && received.Contains((4,0)),"cancelled replay does not publish");
-        await Until(()=>received.Count==5,queue:true);
-        Check(received.Contains((3,1)) && received.Contains((4,1)), "automatic queue resumes unfinished replays");
+        await Until(()=>received.Count==6,queue:true);
+        Check(received.Contains((3,1)) && received.Contains((4,1)) && received.Contains((3,0)),
+            "automatic queue resumes unfinished replays and comparisons");
 
         Select("dual-manual");
         Hold(3); Hold(4);
@@ -320,7 +360,7 @@ internal class View
         Select("dual-switch");
         TickReplayQueue();
         Release(3); Release(4);
-        await Until(()=>received.Count==5,queue:true);
+        await Until(()=>received.Count==6,queue:true);
         Check(!panel.Busy && !_resultsAB.ContainsKey(("dual-pause",4,0)) &&
             !_resultsAB.ContainsKey(("dual-pause",3,1)) && Pid(4,0)!=Pid(3,1),
             "switching drops both previous streams and starts a fresh pair");
@@ -332,8 +372,6 @@ internal class View
         Check(!panel.Parallel && !File.Exists(ParallelBattlePath) && panel.Running(_run,3,1),
             "disabling parallelism drains existing work and clears the saved option");
         Release(3); Release(4);
-        await Until(()=>received.Count==5,queue:true);
-        _floor=3;
         await Until(()=>received.Count==6,queue:true);
         Check(Pid(3,0)==Pid(4,0) && !panel.Busy,"new requests stay on the primary after switching off");
         SetBattleParallel(true);
@@ -342,12 +380,13 @@ internal class View
         Hold(4);
         await Until(()=>panel.LimitReason.Length>0,queue:true);
         Release(4);
-        await Until(()=>received.Count==5,queue:true);
-        Check(Pid(3,1)==Pid(4,0) && panel.LimitDetail.Length>0 && !panel.Busy,
+        await Until(()=>received.Count==6,queue:true);
+        Check(Pid(3,1)==Pid(4,0) && panel.LimitDetail.Length>0 && !panel.Busy && !panel.WaitingForMemory,
             "lost secondary retries unfinished jobs once on the primary");
         Select("dual-reject");
-        await Until(()=>received.Count==5,queue:true);
-        Check(_errorsAB[(_run!,3,1)].Contains("校验失败") && panel.LimitReason.Length==0,
+        await Until(()=>received.Count==6,queue:true);
+        Check(_errorsAB[(_run!,3,1)].Contains("校验失败") && _errorsAB[(_run!,3,0)].Contains("校验失败")
+            && panel.LimitReason.Length==0 && !panel.Busy && received.Distinct().Count()==6,
             "a rejected replay on the secondary is reported, never hidden by a retry");
     }
 
@@ -358,7 +397,7 @@ internal class View
         using var panel=new CombatScheduler(bridge,python,capacity){Parallel=true};
         var v=new View(panel);
         v.Select("dual-low-start");
-        await v.Until(()=>v.received.Count==5,queue:true);
+        await v.Until(()=>v.received.Count==6,queue:true);
         Check(v.Pid(3,1)==v.Pid(4,0) && panel.LimitReason.Contains("内存") && panel.Parallel,
             "low memory at startup prevents a second worker without changing the setting");
 
@@ -373,8 +412,8 @@ internal class View
         Check(!panel.Running(v._run,3,1) && panel.Running(v._run,4,0) && panel.LimitReason.Contains("内存"),
             "memory pressure stops only the extra automatic job");
         Release(3);Release(4);
-        await v.Until(()=>v.received.Count==5,queue:true);
-        Check(v.Pid(3,1)==v.Pid(4,0) && !panel.Busy && v.received.Distinct().Count()==5,
+        await v.Until(()=>v.received.Count==6,queue:true);
+        Check(v.Pid(3,1)==v.Pid(4,0) && !panel.Busy && v.received.Distinct().Count()==6,
             "interrupted work remains queued and completes once");
 
         free=4096;v.Select("dual-hot");
@@ -384,17 +423,104 @@ internal class View
         Check(panel.LimitReason.Length==0,"a brief CPU spike does not change parallelism");
         ms+=1000;idle+=500;panel.Tick();
         for(int i=0;i<5;i++){ms+=1000;idle+=40;panel.Tick();}
-        Check(panel.LimitReason.Contains("CPU") && panel.Running(v._run,3,1),
+        Check(panel.LimitReason.Contains("CPU") && panel.Running(v._run,3,1) && !panel.WaitingForMemory,
             "sustained CPU load drains the extra job without interrupting it");
         Release(3);Release(4);
-        await v.Until(()=>v.received.Count==5,queue:true);
-        v._floor=3;
         await v.Until(()=>v.received.Count==6,queue:true);
         Check(v.Pid(3,0)==v.Pid(4,0) && v.Pid(3,1)!=v.Pid(4,0),"only the primary receives subsequent work");
         v.LegacyWithReplays("dual-legacy");
         v.TickReplayQueue();
         await v.Until(()=>v._recorded!=null,queue:true);
         Check(!panel.Busy && v._autoInfo.Text.Contains("等待整局分析"),"legacy still waits with parallelism enabled");
+    }
+
+    private static async Task RecoveryCases(string bridge, string python)
+    {
+        long ms=0, free=1800, idle=0;
+        int reads=0;
+        var capacity=new CombatCapacity(()=>{reads++;return new CombatCapacity.Sample(free,idle,ms);},()=>ms);
+        using var panel=new CombatScheduler(bridge,python,capacity){Parallel=true};
+        var v=new View(panel);
+        void Poll(int seconds, int idleMs=500)
+        {
+            for(int i=0;i<seconds;i++){
+                ms+=1000;idle+=idleMs;
+                panel.Tick();
+                v._queueDirty=true;
+                v.TickReplayQueue();
+            }
+        }
+        async Task Begin(string path,int last=6)
+        {
+            free=1800;
+            v.Select(path);v.InLab=false;v._report.LastFloor=last;
+            Hold(3);Hold(4);
+            await v.Until(()=>panel.WaitingForMemory && panel.Progress.Contains("holding 3"),queue:true);
+            free=2048;
+        }
+        async Task Finish(int last)
+        {
+            Release(3);Release(4);
+            await v.Until(()=>v.received.Count==2*(last-1),queue:true);
+            Check(v.received.Distinct().Count()==v.received.Count && !panel.Busy &&
+                Enumerable.Range(3,last-2).All(f=>v.Pid(f,0)==v.Pid(f,1)),
+                "one result per mode with both modes on the same process");
+        }
+
+        await Begin("dual-short",4);
+        int before=reads;
+        Poll(8);
+        Check(panel.WaitingForMemory && reads==before,"one free battle skips recovery polling");
+        await Finish(4);
+
+        await Begin("dual-recovery");
+        Poll(4);free=2047;Poll(1);free=2048;Poll(4);
+        Check(panel.WaitingForMemory,"a brief memory dip resets the recovery window");
+        Poll(7,50);
+        Check(panel.WaitingForMemory,"CPU at 95 percent busy prevents recovery");
+        free=-1;Poll(6);free=2048;Poll(4);
+        Check(panel.WaitingForMemory,"unavailable readings never count as healthy seconds");
+        ms+=5000;Poll(4);
+        Check(panel.WaitingForMemory,"a gap in samples restarts the window");
+        v._paused=true;Poll(6);v._paused=false;Poll(5);
+        Check(panel.WaitingForMemory,"paused time does not count toward recovery");
+        before=reads;
+        for(int i=0;i<10;i++)panel.CheckRecovery(true);
+        Check(reads==before,"polls at most once per second while waiting");
+        Poll(1);
+        Check(!panel.WaitingForMemory && panel.LimitReason=="" && panel.Running(v._run,3,1) &&
+            panel.Running(v._run,4,1),"five stable seconds restore the pair during an ongoing battle");
+        await Finish(6);
+        Check(v.Pid(3,1)!=v.Pid(4,1),"recovery actually starts a separate process");
+
+        await Begin("dual-second-dip");
+        Poll(6);
+        await v.Until(()=>panel.Progress.Contains("holding 4"),queue:true);
+        free=900;Poll(1);
+        Check(panel.LimitReason.Contains("内存") && !panel.WaitingForMemory &&
+            panel.Running(v._run,3,1) && !panel.Running(v._run,4,1),
+            "second dip stops only the extra job and exhausts the retry");
+        await v.Until(()=>!panel.Progress.Contains("\n"),queue:true);
+        free=4096;Poll(10);
+        Check(panel.LimitReason.Contains("内存") && panel.Parallel,"no restart loop after a second dip");
+        await Finish(6);
+        Check(v.Pid(3,1)==v.Pid(4,1),"interrupted battle returns to the primary");
+
+        await Begin("dual-new-run");
+        Poll(3);panel.Request(v._run!,3,1);
+        Poll(6);
+        Check(panel.ManualBusy && panel.WaitingForMemory,"manual priority blocks automatic recovery");
+        panel.Parallel=false;Poll(6);
+        Check(panel.LimitReason=="" && !panel.WaitingForMemory && panel.ManualBusy,
+            "disabling parallelism clears the pending retry without stopping manual work");
+        await Finish(6);
+        panel.Parallel=true;
+        free=-1;v.Select("dual-unknown");Hold(3);Hold(4);
+        await v.Until(()=>panel.LimitReason.Length>0,queue:true);
+        free=4096;Poll(10);
+        Check(!panel.WaitingForMemory && panel.LimitReason.Contains("无法"),
+            "unknown initial capacity remains single until an explicit reset");
+        await Finish(6);
     }
 
     public static async Task Main(string[] args)
@@ -407,12 +533,13 @@ internal class View
             ()=>new CombatCapacity.Sample(4096,0,0)));
         await new View(dual).DualCases();
         await CapacityCases(args[0],args[1]);
+        await RecoveryCases(args[0],args[1]);
     }
 }
 '''
 
 def write_harness(root, program=None):
-    for name in ("CombatWorker.cs", "CombatScheduler.cs", "CombatCapacity.cs"):
+    for name in ("CombatWorker.cs", "CombatScheduler.cs", "CombatCapacity.cs", "AdvisorModelPaths.cs"):
         shutil.copyfile(SOURCE / name, root / name)
     tests = HARNESS.replace("    // QUEUE", QUEUE).replace("    // SETTINGS", SETTINGS)
     (root / "Program.cs").write_text(PANEL + (program or tests), encoding="utf8")

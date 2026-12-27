@@ -14,6 +14,26 @@ class AnalysisCancelled(BaseException):
     # Like asyncio.CancelledError: broad per-frame error handlers must not swallow it.
 
 
+class _Previews:
+    """Coalesce background report builds, not progress or interactive results."""
+    def __init__(self, emit, priority):
+        self.emit = emit
+        self.priority = priority
+        self.last = None
+        self.pending = False
+
+    def update(self, selected=False):
+        self.pending = True
+        if self.last is None or monotonic() - self.last >= 3.0 or selected or self.priority()[1]:
+            self.flush()
+
+    def flush(self):
+        if self.pending:
+            self.emit()
+            self.last = monotonic()
+            self.pending = False
+
+
 def deepen(run_path, mod, previous, source, progress, check_cancelled, *, desktop=False, replay_dir=None):
     from target_review import expand
     return expand(run_path, mod, previous, source, progress, check_cancelled,
@@ -29,6 +49,7 @@ def merge_deep(previous, point, origin, choices):
                       for c in rows if c.get("targets"))
 
     if (point["review_source"] != origin["id"] or point["model"] != origin["model"]
+            or (point.get("model_hash") and point["model_hash"] != origin.get("model_hash"))
             or point["pwin"] != origin.get("actual_win") or point["review_before"] != origin["pwin"]
             or len(choices) != len(old) or signature(old) != signature(choices)
             or any(len(c.get("targets", [])) != c.get("target_count", 0) for c in choices)):
@@ -46,10 +67,19 @@ def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, ses
     replay = room_replay.RoomReplay(run, replay_dir, desktop) if room_replay.available(run, replay_dir) else None
     if replay is not None:
         replay.check_cancelled = check_cancelled
+    # Set before importing the model runtime. Only this analysis process and
+    # its floor workers use the short OpenMP wait between consecutive frames.
+    blocktime = os.environ.get("KMP_BLOCKTIME")
     try:
+        if blocktime in (None, "0"):
+            os.environ["KMP_BLOCKTIME"] = "1"
         return _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override,
                         replay, replay_dir, desktop, check_cancelled)
     finally:
+        if blocktime is None:
+            os.environ.pop("KMP_BLOCKTIME", None)
+        elif blocktime == "0":
+            os.environ["KMP_BLOCKTIME"] = blocktime
         if replay is not None:
             replay.close()
 
@@ -128,6 +158,8 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
         if complete and replay is not None:
             if not replay.client.failed:
                 result["room_replay_revision"] = room_replay.REVISION
+                if run.get("is_custom_game") is True:
+                    result["is_custom_game"] = True
             else:
                 result["replay_failure"] = replay.client.error
                 result["warnings"].insert(0, "房间重放进程中断。")
@@ -142,24 +174,27 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     choices = os.environ.get("SPIRE_REVIEW_PRIORITY") == "choices"
     if choices:
         groups = floor_parallel.choices_first(groups, rows)
+    previews = _Previews(lambda: emit(report()), priority)
     workers = floor_parallel.worker_count(len(groups))
     if workers > 1:
         floor_parallel.distribute(
             workers, groups, rows, finished_sources, errors,
             (mod, advisor, character, ledger, logs, route_picks, run if replay is not None else None,
              replay_dir, desktop),
-            priority, progress, lambda: emit(report()), check_cancelled,
+            priority, progress, previews.update, check_cancelled,
         )
     else:
         backend = backend or review.SpireNetBackend(mod, advisor / "models")
 
         def publish(count, pending, selected):
             progress(f"正在复算 {count}/{len(rows)} 个局面 · 待算备选 {pending}{selected}")
-            emit(report())
+            previews.update(selected)
 
         refine(groups, rows, finished_sources, errors, backend, logs, character, replay, ledger,
                vocab, route_picks, priority, publish, check_cancelled)
     check_cancelled()
+    # Step reconstruction can take time. Publish any deferred floor results first.
+    previews.flush()
     return report(complete=True)
 
 

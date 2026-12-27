@@ -1,9 +1,12 @@
 """Recover verified inputs before a practice target, including before the first scan."""
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 from pathlib import Path
 
+import combat_baseline
+import combat_diagnostics
 import combat_replay
 import combat_steps
 import review
@@ -35,11 +38,10 @@ def _recording(session, serial, following, decoder, *, opening_floor=None, event
     wanted = {serial}
     if following is not None:
         next_session, number = combat_steps._key(following)
-        if next_session != session or not number or number <= serial:
-            raise ValueError("连续操作结束后缺少同一会话的下一张实录画面。")
-        wanted.add(number)
-        if following["verb"] == "choice_result":
-            wanted.add(number - 1)
+        if next_session == session and number and number > serial:
+            wanted.add(number)
+            if following["verb"] == "choice_result":
+                wanted.add(number - 1)
     folder = review.ADVISOR / "frames" / session
     source = review.frame_files(folder) if entries_by_folder is None else entries_by_folder.get(session, ())
     entries = [e for e in source if e[1] <= max(wanted)]
@@ -67,16 +69,15 @@ def _recording(session, serial, following, decoder, *, opening_floor=None, event
         if number not in wanted or not frame.gvals[schema.G.IN_COMBAT]:
             continue
         if number == serial:
-            if auto and (frame.n_actions != 1 or actual):
-                raise ValueError("连续操作起点不是唯一的自动动作。")
+            if auto and frame.n_actions > 1:
+                auto = False
             if not auto and not actual and opening_floor is None and entries_by_folder is None:
                 raise ValueError("连续操作起点缺少实战决策记录。")
         verb = ""
         if 0 <= chosen < frame.n_actions:
             row = frame.table(schema.Table.ACTIONS)[chosen]
             verb = schema.Verb(int(row[schema.ActionCol.VERB])).name
-        elif chosen != -1:
-            raise ValueError("连续操作的实录动作编号越界。")
+
         anchors[session, number] = dict(
             session=session, serial=number, automatic=auto, kind=kind, _chosen_index=chosen,
             decision_verb=verb, floor=int(frame.gvals[schema.G.TOTAL_FLOOR]),
@@ -139,9 +140,9 @@ def verified_prefix(run_path: Path, floor: int, session: str, serial: int, seq: 
     if not anchor or anchor["floor"] != floor or anchor["round"] != actions[offsets[0]]["round"]:
         raise ValueError("连续操作起点的实录画面缺失或楼层、回合不符。")
 
-    with combat_replay.CombatReplayClient(*bridge._resolve_combat_engine(review.HERE.parent)) as client:
-        baseline, _ = client.run_baseline(
-            save, actions, capture_frames=True, flags=flags,
+    with closing(combat_replay.CombatReplayClient(*bridge._resolve_combat_engine(review.HERE.parent))) as client:
+        baseline, _ = combat_baseline.run(
+            client, save, attempt, flags=flags,
             event_choice_keys=events,
             disabled_melted=bridge._extract_disabled_melted(save, attempt))
     frames, spans = combat_steps._validated_frames(baseline, attempt, review.ADVISOR / "frames", decoder)
@@ -153,22 +154,24 @@ def verified_prefix(run_path: Path, floor: int, session: str, serial: int, seq: 
     stop = spans[target][0]
     if gap and frames[stop].n_actions == 1:
         raise ValueError("唯一自动动作不能作为实时推理的接手点。")
-    if opening:
-        # The first real scan follows the entire gap. It proves convergence
-        # only. Do not replay the scan or anything after the requested input.
-        combat_steps.verify_gap_boundary(actions[right], frames[spans[right][0]], anchor, files[key])
-        start = 0
-    else:
-        end_verified = combat_steps._end_relic_verified(attempt, baseline)
-        combat_steps._verify_group(offsets, frames, actions, anchor, files,
-                                   anchors=anchors, steps=steps, spans=spans, decoder=decoder,
-                                   end_relic_verified=end_verified)
-        if gap and right == len(actions) and not end_verified:
-            raise ValueError("末手缺少可核对的战斗结束证据。")
-        # Earlier picks are already in the recorded floor prefix.
-        start = spans[offsets[0]][-1]
-        if anchor["_chosen_index"] not in (-1, steps[start]["action"]):
-            raise ValueError("连续操作的第一手与实战选择不一致。")
+    # The actual target is always the verified host step. A mismatch with an
+    # observation must not discard it or feed that observation into the model.
+    start = 0 if opening else spans[offsets[0]][-1]
+    try:
+        if opening:
+            combat_steps.verify_gap_boundary(actions[right], frames[spans[right][0]], anchor, files[key])
+        else:
+            end_verified = combat_steps._end_relic_verified(attempt, baseline)
+            combat_steps._verify_group(offsets, frames, actions, anchor, files,
+                                       anchors=anchors, steps=steps, spans=spans, decoder=decoder,
+                                       end_relic_verified=end_verified)
+            if gap and right == len(actions) and not end_verified:
+                raise ValueError("末手缺少可核对的战斗结束证据。")
+            if anchor["_chosen_index"] not in (-1, steps[start]["action"]):
+                raise ValueError("连续操作的第一手与实战选择不一致。")
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else "连续操作快照不可用"
+        combat_diagnostics.record(attempt, "练习接手", [seq], reason, "按重放局面恢复操作历史", serial=serial)
 
     # Header ids are remapped by the caller. The model vocabulary and catalog
     # must still match the original scan across the entire replayed segment.
@@ -176,14 +179,9 @@ def verified_prefix(run_path: Path, floor: int, session: str, serial: int, seq: 
     hashes = recorded[12:20]
     if any(frame.payload[12:20] != hashes for frame in frames[start:stop + 1]):
         raise ValueError("连续操作的重放词表或目录与实战不符。")
-    # A forced transition was peeked, never committed to Advisor's history.
-    # For a real first decision preserve the exact observation Advisor saw,
-    # including any verified, transient relic display lag.
     prefix = []
     for i in range(start, stop):
-        recorded_step = not opening and i == start
-        peek = anchor["automatic"] if recorded_step else (gap and frames[i].n_actions == 1)
-        if peek:
+        if frames[i].n_actions == 1 and (gap or (i == start and anchor["automatic"])):
             continue
-        prefix.append(dict(raw=recorded if recorded_step else frames[i].payload, chosen=steps[i]["action"]))
+        prefix.append(dict(raw=frames[i].payload, chosen=steps[i]["action"]))
     return prefix, hashlib.sha256(frames[stop].payload[64:]).hexdigest()

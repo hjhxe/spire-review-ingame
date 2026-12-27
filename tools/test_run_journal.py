@@ -49,6 +49,21 @@ class JournalTest(unittest.TestCase):
         self.path.write_text("".join(json.dumps(e) + "\n" for e in self.records), encoding="utf8")
         return j.load(self.root, self.run)
 
+    def test_missing_combat_snapshots_are_handled_by_battle_replay_only(self):
+        self.add("combat_begin", attempt="a")
+        for serial, kind in enumerate(("COMBAT", "CARDSELECT"), 1):
+            self.add("frame", kind=kind, session="s", serial=serial, sha=self.sha)
+        self.add("combat_end", attempt="a")
+        self.add("frame", kind="CARDSELECT", session="room", serial=3, sha=self.sha)
+        plan = self.load()
+        self.assertEqual(plan.entries(self.root / "s"), [])
+        plan.conflicts.add(("s", 1))
+        plan.combat_inputs = {("s", 1): [dict(seq=1)]}
+        result = jt.report_summary(plan, dict(points=[], decisions=[], warnings=[]), True)
+        self.assertEqual(result["warnings"], [])
+        plan.entries(self.root / "room")
+        self.assertEqual(len(plan.warnings), 1)
+
     def test_async_save_cuts_at_serialization_and_retains_victory(self):
         self.add("combat_begin", attempt="won")
         self.add("combat_end", attempt="won")
@@ -170,6 +185,75 @@ class JournalTest(unittest.TestCase):
             self.load()
         self.records[-2].update(parentStream="first", through=2)
         self.assertEqual([e["id"] for e in self.load(False).actions], [1])
+
+    def archived_reload(self, count):
+        folder = self.root / "checkpoints" / ("121-" + hashlib.sha256(b"TEST").hexdigest()[:16].upper())
+        folder.mkdir(parents=True, exist_ok=True)
+        data = dict(start_time=121, rng=dict(seed="TEST"), players=[{}], current_act_index=0,
+                    map_point_history=[[{}] * 7], num_reloads=count)
+        payload = json.dumps(data).encode()
+        self.sha = hashlib.sha256(payload).hexdigest().upper()
+        path = folder / f"act-01-room-08-room-entry-{self.sha[:24]}.save"
+        path.write_bytes(payload)
+        return path, self.sha
+
+    def old_reloads(self):
+        original, source = self.archived_reload(0)
+        self.add("save", through=1, checkpoint=source)
+        self.add("combat_begin", attempt="abandoned")
+        self.reload("second")
+        self.add("combat_begin", attempt="also-abandoned")
+        self.action(1)
+        rewritten, target = self.archived_reload(1)
+        self.reload("third", parentStream=None, through=None)
+        self.add("combat_begin", attempt="final")
+        return original, rewritten, target
+
+    def test_archived_reload_needs_exact_game_serialization_and_keeps_only_final_attempt(self):
+        original, rewritten, target = self.old_reloads()
+        with patch("room_replay.reload_hash", return_value=target) as verify:
+            plan = self.load()
+            self.assertEqual(verify.call_args.args[1], original.read_bytes())
+        self.assertEqual(plan.reloads, [7, 7])
+        self.assertEqual(plan.attempts[7], ["final"])
+        self.assertEqual(plan.discarded, 1)
+        self.assertEqual(plan.checkpoints([original, rewritten]), [rewritten, original])
+        self.assertEqual([e["type"] for e in plan.events], ["start", "load", "load", "combat_begin", "end"])
+        self.assertEqual([json.loads(line) for line in self.path.read_bytes().splitlines()], self.records)
+        with patch("room_replay.reload_hash", return_value="F" * 64), self.assertRaisesRegex(j.JournalError, "唯一"):
+            self.load(False)
+        for error in (RuntimeError("重放进程退出"), OSError("重放程序未启动")):
+            with patch("room_replay.reload_hash", side_effect=error), self.assertRaisesRegex(
+                    j.JournalError, "读档自动保存校验失败.*" + str(error)):
+                self.load(False)
+        with patch("room_replay.reload_hash", return_value=None), self.assertRaisesRegex(j.JournalError, "摘要无效"):
+            self.load(False)
+
+    def test_archived_reload_refuses_damaged_files_or_conflicting_history(self):
+        original, rewritten, target = self.old_reloads()
+        self.add("end", won=False)
+        with patch("room_replay.reload_hash", return_value=target) as verify:
+            for path in (original, rewritten):
+                data = path.read_bytes()
+                path.write_bytes(data + b" ")
+                with self.assertRaisesRegex(j.JournalError, "唯一"):
+                    self.load(False)
+                path.write_bytes(data)
+            for change in (dict(floor=8), dict(parentStream="first", through=1), dict(through=3)):
+                with patch.dict(self.records[-3], change), self.assertRaisesRegex(j.JournalError, "唯一"):
+                    self.load(False)
+            with patch.dict(self.records[3], tracksReloadWrites=True), self.assertRaisesRegex(j.JournalError, "唯一"):
+                self.load(False)
+            for change in (dict(type="gap"), dict(type="save", checkpoint="F" * 64, through=1)):
+                with patch.dict(self.records[-4], change), self.assertRaisesRegex(j.JournalError, "唯一"):
+                    self.load(False)
+            verify.assert_not_called()
+
+    def test_archived_reload_rejects_two_identical_prior_loads(self):
+        _, _, target = self.old_reloads()
+        self.records.insert(3, dict(self.records[3], stream="other"))
+        with patch("room_replay.reload_hash", return_value=target), self.assertRaisesRegex(j.JournalError, "唯一"):
+            self.load()
 
     def test_missing_end_sequence_break_and_wrong_run_are_rejected(self):
         with self.assertRaisesRegex(j.JournalError, "结束"):

@@ -16,6 +16,71 @@ def estimate(simulate, legal=(0, 1)):
 
 
 class SamplingTests(unittest.TestCase):
+    def test_real_outcome_supplies_identical_peek_without_skipping_simulations(self):
+        schema = SimpleNamespace(H=SimpleNamespace(HOST_US=14), G=SimpleNamespace(IN_COMBAT=0),
+                                 Kind=SimpleNamespace(CARD_SELECT=1), Table=SimpleNamespace(SEATS=1))
+        backend = Mock(schema=schema, model_hash="weights", engine=SimpleNamespace(games={}))
+        backend.evaluate.side_effect = lambda *args: dict(ok=True, model="test", model_hash="weights",
+                                                          pwin=.74 if args[4] == 0 else .69)
+        replay = object.__new__(room_replay.RoomReplay)
+        replay.deep_source = None
+
+        def frame(timing):
+            return SimpleNamespace(kind=2, gvals=[1], relic_digest="r", table=lambda _: (),
+                                   payload=bytes(56) + timing.to_bytes(4, "little") + b"same")
+
+        replay._locate = Mock(return_value=("save", []))
+        replay._reach_recorded_result = Mock(return_value=frame(1))
+        replay._native = Mock(return_value=frame(2))
+        with (patch.object(review, "room_choice_actions", return_value=[0, 1]),
+              patch.object(review, "game_choice_titles", return_value={}),
+              patch.object(room_replay, "complete_layout", return_value=True)):
+            for run in (1, 2):
+                row = dict(id="here", serial=8, model="test")
+                pending = frame(0), 0, {0: "A", 1: "B"}, row, object()
+                choices = review.finish_scores(replay.choices(backend, pending, frame(1), "floor", 9,
+                                                               "DEFECT", None, (), {}))
+                self.assertEqual([(c["win"], c["replay_samples"]) for c in choices], [(.74, 4), (.69, 4)])
+                self.assertEqual(row["actual_win"], .74)
+                self.assertEqual(replay._native.call_count, run * 8)
+                self.assertEqual(backend.evaluate.call_count, run * 2)
+                self.assertFalse(backend.engine.games)
+
+    def test_peeks_are_bounded_and_require_the_same_history_model_and_relics(self):
+        backend = Mock(schema=SimpleNamespace(H=SimpleNamespace(HOST_US=14)), model_hash="a",
+                       engine=SimpleNamespace(games={"key": object()}))
+        backend.evaluate.side_effect = lambda *args: dict(ok=True, model="test", model_hash=backend.model_hash)
+        cache = {}
+
+        def peek(relic="r"):
+            frame = SimpleNamespace(payload=bytes(64), relic_digest=relic)
+            return room_replay._choice_peek(backend, frame, "key", 9, 1, "DEFECT", "test", cache)
+
+        with patch.object(room_replay, "MAX_CHOICE_PEEKS", 3):
+            peek()
+            peek()
+            backend.engine.games["key"] = object()
+            peek()
+            peek("other")
+            backend.model_hash = "b"
+            peek()
+            peek("over limit")
+            peek("over limit")
+        self.assertEqual(len(cache), 3)
+        self.assertEqual(backend.evaluate.call_count, 6)
+
+    def test_unusable_peeks_are_never_reused(self):
+        backend = Mock(schema=SimpleNamespace(H=SimpleNamespace(HOST_US=14)), model_hash="a",
+                       engine=SimpleNamespace(games={"key": object()}))
+        frame = SimpleNamespace(payload=bytes(64), relic_digest="r")
+        for change in (dict(ok=False), dict(model="other"), dict(model_hash="other"),
+                       dict(trackers_reset=True), dict(character_mismatch=True)):
+            with self.subTest(change=change):
+                backend.evaluate.return_value = dict(ok=True, model="test", model_hash="a") | change
+                cache = {}
+                room_replay._choice_peek(backend, frame, "key", 9, 1, "DEFECT", "test", cache)
+                self.assertFalse(cache)
+
     def test_room_simulation_finishes_rewards_and_does_not_reopen_a_skipped_offer(self):
         kinds = SimpleNamespace(CARD_SELECT=1, CONFIRM=2, CARD_REWARD=3, BUNDLE=4, CRYSTAL=5, REWARD=6,
                                 EVENT=8, SHOP=9, MAP=10, REST=11)
@@ -172,11 +237,12 @@ class SamplingTests(unittest.TestCase):
         kinds = SimpleNamespace(CARD_SELECT=1, CONFIRM=2, CARD_REWARD=3, BUNDLE=4, CRYSTAL=5, REWARD=6,
                                 EVENT=8, SHOP=9, MAP=10, REST=11)
         schema = SimpleNamespace(Kind=kinds, H=SimpleNamespace(HOST_US=14), G=SimpleNamespace(IN_COMBAT=0))
-        backend = Mock(schema=schema)
+        backend = Mock(schema=schema, model_hash="weights")
+        reply = dict(ok=True, model="test", model_hash="weights")
         backend.evaluate.side_effect = [
-            {"model": "test", "actions": [{"row": 0, "banned": True}, {"row": 1}]},
-            {"model": "test", "pwin": .78},
-            {"model": "test", "pwin": .74},
+            dict(reply, actions=[{"row": 0, "banned": True}, {"row": 1}]),
+            dict(reply, pwin=.78),
+            dict(reply, pwin=.74),
         ]
         replay = object.__new__(room_replay.RoomReplay)
         def frame(kind, timing, state):

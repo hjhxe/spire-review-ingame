@@ -11,3 +11,62 @@
              case "search-fork-test":
                  return SpireHost.Search.Tests.ForkTests.Run(session, a);
              case "draw-knowledge-test":
+--- a/host/SpireHost.Driver/Episode.cs
++++ b/host/SpireHost.Driver/Episode.cs
+@@ -35,5 +35,12 @@
+     /// </summary>
+     public string? SavedRunJson;
+-
++
++    // Spire Review only. Shadow serving and new episodes retain the original mode restrictions.
++    public bool IsReviewCheckpoint { get; private init; }
++    public static EpisodeSpec ForReviewCheckpoint(string json) => new()
++    {
++        Characters = Array.Empty<string>(), SavedRunJson = json, IsReviewCheckpoint = true
++    };
++
+     public string Character => Characters.Length > 0 ? Characters[0] : "";
+ }
+--- a/host/SpireHost.Driver/RunDriver.cs
++++ b/host/SpireHost.Driver/RunDriver.cs
+@@ -520,3 +520,10 @@
+         string seed = save.SerializableRng?.Seed ?? "";
++        // Check the original save before FromSerializable clamps the ascension to the game mode.
++        if (spec.IsReviewCheckpoint && save.IsCustomGame &&
++            (string.IsNullOrWhiteSpace(seed) || save.Ascension is < 0 or > 10 || save.Modifiers is not { Count: 0 }))
++        {
++            throw new EpisodeAbortException(AbortReason.StartFailed, "bad_save",
++                "Custom review requires a saved seed, ascension 0..10 and no modifiers.");
++        }
+         result.Seed = seed;
+         int wongo = _opt.DebugWongoPoints >= 0 ? _opt.DebugWongoPoints : VeteranProfile.WongoPointsFor(seed);
+--- a/host/SpireHost.Fidelity/FidelityInvariants.cs
++++ b/host/SpireHost.Fidelity/FidelityInvariants.cs
+@@ -20,6 +20,6 @@
+ ///   * TestMode.IsOn and NonInteractiveMode.AutoSlayerCheck() == false (AutoSlayer.cs:66, NonInteractiveMode.cs:8-21);
+ ///   * every static test hook of the game is inert (see <see cref="StaticHooks"/>);
+-///   * the run is Standard and not custom and the driver set ForceDiscoveryOrderModifications to the value of the
+-///     real predicate (RunManager.cs:644-663), i.e. true;
++///   * ordinary Standard and Dread runs, plus unmodified single-player Standard custom checkpoints for Spire Review.
++///     ForceDiscoveryOrderModifications follows the game predicate and stays false for custom runs;
+ ///   * no seat plays the test character Deprived (LargeCapsule.cs:40/49, ScrollBoxes.cs:98);
+ ///   * the net service fits the seat count (phase H5): one seat = the game's own NetSingleplayerGameService and no
+@@ -68,7 +68,9 @@
+         RunState run = ctx.Run;
+         bool isStandard = run.GameMode == GameMode.Standard && !run.IsCustomGame;
+         bool isDread = run.GameMode == GameMode.Dread && !run.IsCustomGame;
+-        Require(isStandard || isDread, "standard_run",
+-            "The host starts Standard or Dread, non-custom runs only (the lobby path it reproduces); anything else needs its own review of RunManager.ShouldApplyTutorialModifications (RunManager.cs:644-663).");
++        bool isCustomReplay = ctx.Spec.IsReviewCheckpoint && run.IsCustomGame && run.GameMode == GameMode.Standard
++            && run.Players.Count == 1 && run.Modifiers.Count == 0;
++        Require(isStandard || isDread || isCustomReplay, "standard_run",
++            "Expected an ordinary Standard or Dread run, or a solo Standard custom review checkpoint without modifiers.");
+         Require(ctx.RunManager.ForceDiscoveryOrderModifications == isStandard, "discovery_order_real_branch",
+             "ForceDiscoveryOrderModifications must equal (GameMode == Standard && !IsCustomGame) at OnRunSetUp (DECISIONS-H1 D.5).");
+--- a/host/SpireHost.Fidelity/Patches/FidelityPatches.cs
++++ b/host/SpireHost.Fidelity/Patches/FidelityPatches.cs
+@@ -83,3 +83,3 @@
+             "Asserts every run that the audit sites proven inert stay inert: TestMode on, AutoSlayerCheck() false, TestRngInjector / TestFlags / RestSiteOption.generateForTests / " +
+-            "CardSelectorStack._testSelector unset, Standard non-custom run with ForceDiscoveryOrderModifications (the value of the real predicate), no Deprived seat. " +
++            "CardSelectorStack._testSelector unset, supported run mode with the game's discovery order predicate, no Deprived seat. " +
+             "Violation = Aborted(StartFailed, fidelity_assert:<id>).");

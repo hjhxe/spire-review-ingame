@@ -1,4 +1,5 @@
 """Exercise the real result cache and baseline gate with a small deterministic host."""
+import base64
 import io
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
 import bridge
 import combat_diff
+import combat_inference
 import combat_worker
 import recording_source
 import review
@@ -51,6 +53,79 @@ class CombatWorkerTests(unittest.TestCase):
 
     def ask(self, floor=2, start=1):
         return combat_worker.execute(self.session, dict(floor=floor, start=start), lambda _: None)
+
+    def simulate_hand(self):
+        raw = b"step" + bytes(4) + b"deck"
+        self.host.run_baseline.return_value[0]["stepFrames"] = [
+            dict(step=0, turn=1, action=0, frame=base64.b64encode(raw).decode())]
+        self.enterContext(patch.object(bridge.combat_replay, "build_turn_contexts",
+                                       return_value={1: {}, 2: {"prev_action": 0}}))
+        schema = SimpleNamespace(H=SimpleNamespace(HOST_US=1))
+        proto = SimpleNamespace(parse_frame=lambda data: SimpleNamespace(n_actions=1))
+        self.enterContext(patch.dict(sys.modules, {"spire": SimpleNamespace(schema=schema), "spire.proto": proto}))
+        self.enterContext(patch.object(combat_inference.decision_results, "observe", return_value=True))
+        model = self.engine.return_value
+        model.model.reset_flags = 134216475
+        model.infer.return_value = dict(ok=True, id=1, model="silent", reset_flags=134216475,
+                                        trackers_reset=False, character_mismatch=False, n_actions=1, pwin=.8,
+                                        actions=[dict(row=0, prob=1., banned=False)])
+
+        def simulate(save, actions, engine, **options):
+            engine.infer(req_id=1, game="unique", frame_bytes=raw, prev_action=-1, peek=False)
+            return self.host.run_takeover.return_value
+
+        self.host.run_takeover.side_effect = simulate
+        return model.infer
+
+    def test_both_orders_share_inference_but_still_replay_and_observe_for_rating(self):
+        infer = self.simulate_hand()
+        for first in (0, 1):
+            floor = first + 2
+            self.ask(floor, first)
+            size = self.session.baseline_bytes
+            self.ask(floor, 1 - first)
+            self.assertLess(self.session.baseline_bytes, size)
+            self.assertTrue(self.estimate.call_args.args[-1].valid)
+            self.assertEqual(len(self.estimate.call_args.args[-1].frames), 1)
+        self.assertEqual(infer.call_count, 2)
+        self.assertEqual(self.host.run_takeover.call_count, 4)
+        self.assertEqual(self.estimate.call_count, 2)
+        self.session.close()
+        self.assertEqual(self.session.baseline_bytes, 0)
+        self.assertEqual(len(self.session.cached_fights([2, 3])), 4)
+        self.assertIsNone(self.session.engine)
+
+    def test_no_reuse_for_partial_refresh_changed_weights_or_failed_rating(self):
+        infer = self.simulate_hand()
+        self.ask()
+        self.ask(start=2)
+        self.session.analyze(2, 1, lambda _: None, limit=1)
+        self.assertEqual(infer.call_count, 3)
+        self.ask(start=0)
+        self.assertEqual(infer.call_count, 3)
+        self.ask(3)
+        self.session.analyze(3, 0, lambda _: None, refresh=True)
+        self.ask(4)
+        self.ckpt.return_value = (self.save, "silent", "new-model")
+        self.ask(4, 0)
+        self.estimate.side_effect = ValueError("reward")
+        self.ask(5)
+        self.ask(5, 0)
+        self.assertEqual(infer.call_count, 9)
+
+    def test_failed_branch_and_eviction_leave_no_reusable_replies(self):
+        infer = self.simulate_hand()
+        self.ask()
+        self.session.BASELINE_LIMIT = self.session.baseline_bytes
+        self.ask(3)
+        self.assertEqual(len(self.session.baselines), 1)
+        self.ask(start=0)
+        self.assertEqual(infer.call_count, 3)
+        with patch.object(combat_diff, "save_cached", side_effect=OSError("write failure")):
+            with self.assertRaisesRegex(OSError, "write failure"):
+                self.ask(4)
+        self.ask(4, 0)
+        self.assertEqual(infer.call_count, 5)
 
     def test_one_engine_and_verified_baseline_but_separate_simulations(self):
         for first in (0, 1):
@@ -93,6 +168,14 @@ class CombatWorkerTests(unittest.TestCase):
         saved = path.read_bytes()
         self.assertEqual(self.ask(start=1)["modelFinalHp"], 25)
         self.assertEqual(path.read_bytes(), saved)
+
+    def test_snapshot_difference_does_not_block_ai_or_battle_rating(self):
+        mismatch = dict(seq=1, serial=4)
+        with patch.object(bridge.combat_replay, "verify_frame_digests", return_value=dict(mismatched=[mismatch])):
+            self.assertTrue(self.ask(start=0)["ok"])
+            self.assertEqual(self.ask()["postCombat"]["player"], .6)
+        self.host.run_baseline.assert_called_once()
+        self.assertEqual(self.host.run_takeover.call_count, 2)
 
     def test_bad_recheck_drops_baseline_and_never_saves_result(self):
         self.ask()
@@ -161,6 +244,17 @@ class CombatWorkerTests(unittest.TestCase):
         self.assertEqual(len(self.session.baselines), 1)
         self.assertEqual(self.ask(start=0)["baselineMs"], 50)
 
+    def test_reject_cached_result_with_different_weights(self):
+        self.assertEqual(self.ask()["modelHash"], "abcd")
+        self.ckpt.return_value = (self.save, "renamed", "abcd")
+        self.assertFalse(self.ask()["fromCache"])
+        file, = review.OUTPUT.rglob("*.json")
+        data = json.loads(file.read_bytes())
+        data["result"]["modelHash"] = "other"
+        file.write_text(json.dumps(data))
+        self.assertEqual(self.session.cached_fights([2]), [])
+        self.assertFalse(self.ask()["fromCache"])
+
     def test_cancellation_does_not_publish_completed_cache(self):
         def interrupt(*args, **kwargs):
             self.args.cancel.touch()
@@ -169,6 +263,7 @@ class CombatWorkerTests(unittest.TestCase):
         with self.assertRaises(AnalysisCancelled):
             self.ask()
         self.assertFalse(list(review.OUTPUT.rglob("*.json")))
+        self.assertEqual(self.session.baseline_bytes, 0)
         self.args.cancel.unlink()
         self.host.run_takeover.side_effect = None
         self.assertTrue(self.ask()["ok"])

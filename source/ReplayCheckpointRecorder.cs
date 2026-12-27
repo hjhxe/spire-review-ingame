@@ -71,15 +71,15 @@ internal sealed class ReplayCheckpointRecorder : IDisposable
         }
         _ = __result.ContinueWith(static (_, state) =>
         {
-            var (owner, payload, point) = ((ReplayCheckpointRecorder, byte[], RunJournal.SavePoint?))state!;
-            owner.Enqueue(payload, point);
+            var (owner, payload, write) = ((ReplayCheckpointRecorder, byte[], RunJournal.SaveWrite?))state!;
+            owner.Enqueue(payload, write);
         }, (recorder, __1, RunJournal.CurrentSave), CancellationToken.None,
             TaskContinuationOptions.OnlyOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    private void Enqueue(byte[] payload, RunJournal.SavePoint? point)
+    private void Enqueue(byte[] payload, RunJournal.SaveWrite? write)
     {
-        RunJournal.Saved(point, payload);
+        RunJournal.Saved(write, payload);
         _pending.Writer.TryWrite(payload);
     }
 

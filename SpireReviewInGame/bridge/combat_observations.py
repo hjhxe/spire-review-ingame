@@ -123,7 +123,7 @@ def _selection_edits(action, rows, occupied, read, decoder, render):
             elif not row["automatic"]:
                 formatted = render(row, read(j), index)
                 edits[j] = dict(row, chosen=formatted["chosen"], top=formatted["top"],
-                                decision_verb="SELECT_CARD", verified_action=True)
+                                decision_verb="SELECT_CARD", verified_action=True, _chosen_index=index)
     return edits
 
 

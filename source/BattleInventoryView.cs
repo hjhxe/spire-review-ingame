@@ -233,7 +233,7 @@ internal sealed partial class ReviewView
 
     private static void Artwork(Node parent, Texture2D? icon, int width, int height, bool dim = false)
     {
-        if (icon == null) return;
+        if (!GodotObject.IsInstanceValid(icon)) return;
         parent.AddChild(new TextureRect {
             Texture = icon, CustomMinimumSize = new Vector2(width, height),
             TextureFilter = CanvasItem.TextureFilterEnum.Linear,

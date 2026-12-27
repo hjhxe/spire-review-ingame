@@ -15,7 +15,7 @@ internal sealed partial class ReviewView
         System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),"SpireReview");
     private static string ParallelBattlePath => Path.Combine(ReviewHome,"parallel-battles.enabled");
     private bool _paused, _queueDirty, _cacheScanned;
-    // Only battles opened in this report are queued for an independent comparison.
+    // Opened battles get priority. Only legacy recordings limit comparisons to this list.
     private readonly List<int> _diffRequested = new();
     private string? _queueRun;
     private int[] _jobs = Array.Empty<int>();
@@ -172,18 +172,18 @@ internal sealed partial class ReviewView
             _combatPanel.ReadCaches(path, _jobs.Where(_recorded.ContainsKey).ToArray());
         }
         int focus = InLab && _run == path ? _floor : 0;
-        var replay = QueueStatus(path, _jobs, 1, legacy ? 0 : focus);
-        var diff = QueueStatus(path, _diffRequested, 0, focus);
+        if (_combatPanel.WaitingForMemory)
+            _combatPanel.CheckRecovery(!legacy && !_paused && _cacheScanned && HasTwoFreeBattles(path));
         if (!legacy && !_paused && _cacheScanned && _combatPanel.CanSchedule)
             DispatchBattles(path, focus);
+        var replay = QueueStatus(path, _jobs, 1, legacy ? 0 : focus);
+        var diff = QueueStatus(path, DecisionFloors, 0, focus);
         // Only the legacy analyzer waits for the report and all automatic replays.
         bool analyzing = _reportTask!=null || _pendingAnalysis!=null || _readTask!=null || _listTask!=null;
         if (legacy && (analyzing || replay.Next > 0) && _combatPanel.AutomaticDiff)
             _combatPanel.StopAutomatic();
-        // Keep the active job. At the next free slot, prefer the visible fight,
-        // then requested comparisons over background replays. Either can run first.
         bool focusedReplay = focus > 0 && replay.Next == focus && diff.Next != focus;
-        bool preferDiff = !legacy && diff.Next > 0 && !focusedReplay;
+        bool preferDiff = !legacy && !focusedReplay && _diffRequested.Contains(diff.Next);
         bool comparing = _combatPanel.AutomaticDiff || (!_combatPanel.AutomaticReplay &&
             (preferDiff || replay.Next == 0 && diff.Total > 0));
         var pending = comparing ? diff : replay;
@@ -212,6 +212,24 @@ internal sealed partial class ReviewView
         }
     }
 
+    private IReadOnlyList<int> DecisionFloors => _report?.Legacy == true ? _diffRequested : _jobs;
+
+    // Comparisons already tied to the primary reuse its inference results.
+    // Only new T1 jobs on distinct floors justify loading another model.
+    private bool HasTwoFreeBattles(string path)
+    {
+        if (_recorded == null) return false;
+        int count = 0;
+        foreach (int floor in _jobs)
+        {
+            var key = (path, floor, 1);
+            if (_recorded.ContainsKey(floor) && !_resultsAB.ContainsKey(key) &&
+                !_errorsAB.ContainsKey(key) && _combatPanel.Unassigned(floor) && ++count == 2)
+                return true;
+        }
+        return false;
+    }
+
     private void DispatchBattles(string path, int focus)
     {
         if (_recorded == null) return;
@@ -222,22 +240,27 @@ internal sealed partial class ReviewView
             if (_combatPanel.TrySchedule(path, floor, start)) _dirty = true;
         }
 
-        // Each slot takes a different battle. Keep the focus and open-only rules
-        // even when the other slot is still processing a previous selection.
-        if (focus > 0)
+        // Keep opened fights responsive. Background T1 results feed the ratings
+        // and can be reused for the remaining independent turn comparisons.
+        if (focus > 0 && _jobs.Contains(focus))
         {
-            if (_diffRequested.Contains(focus)) Offer(focus, 0);
-            if (_jobs.Contains(focus)) Offer(focus, 1);
+            Offer(focus, 0);
+            Offer(focus, 1);
         }
         foreach (int floor in _diffRequested)
         {
             if (!_combatPanel.CanSchedule) return;
-            if (floor != focus) Offer(floor, 0);
+            if (floor != focus && _jobs.Contains(floor)) Offer(floor, 0);
         }
         foreach (int floor in _jobs)
         {
             if (!_combatPanel.CanSchedule) return;
             if (floor != focus) Offer(floor, 1);
+        }
+        foreach (int floor in DecisionFloors)
+        {
+            if (!_combatPanel.CanSchedule) return;
+            if (!_diffRequested.Contains(floor)) Offer(floor, 0);
         }
     }
 

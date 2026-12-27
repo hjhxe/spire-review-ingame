@@ -84,6 +84,7 @@ internal sealed class PracticeAuditCounters
 internal static class PracticeSandbox
 {
     private const string PatchId = "SpireReview.PracticeSandbox";
+    internal const string ReviewInputGroup = "SpireReview.PracticeInput";
     private static readonly object Gate = new();
     private static Harmony? _harmony;
 
@@ -270,6 +271,10 @@ internal static class PracticeSandbox
                 PatchRequired(harmony,
                     AccessTools.Method(autoPlayType, "Tick", new[] { advisorLoopType, typeof(double), typeof(bool) }),
                     prefix: nameof(GateAutoPlayTickPrefix));
+                PatchOptional(harmony,
+                    AccessTools.Method(typeof(SpireAdvisor.Game.Assist), nameof(SpireAdvisor.Game.Assist.DismissStuckHoverTips),
+                        new[] { typeof(bool), typeof(bool), typeof(Control) }),
+                    prefix: nameof(KeepPracticeFocusPrefix));
                 PatchRequired(harmony,
                     AccessTools.Method(autoPlayType, "HandleGameOverAndRestartAsync", Type.EmptyTypes),
                     prefix: nameof(BlockAutoPlayTaskPrefix));
@@ -1043,6 +1048,18 @@ internal static class PracticeSandbox
             _frameDumpTranspilerVerified &&
             State == PracticeState.Playing &&
             PracticeAdvisorController.State == AdvisorHandoffState.Live);
+
+    // Godot cancels a pending button click on focus loss. Keep the normal
+    // press/release and keyboard behavior while Advisor clears game tooltips.
+    private static void KeepPracticeFocusPrefix(ref bool releaseFocus)
+    {
+        if (!releaseFocus || !_isIsolated || NGame.Instance is not { } game ||
+            !GodotObject.IsInstanceValid(game) || !game.IsInsideTree()) return;
+
+        var owner = game.GetViewport().GuiGetFocusOwner();
+        if (owner?.GetCanvasLayerNode()?.IsInGroup(ReviewInputGroup) == true)
+            releaseFocus = false;
+    }
 
     private static bool GateAutoPlayTickPrefix()
     {

@@ -84,8 +84,11 @@ public static class Entry
             DecisionRecorder? decisions = null;
             try
             {
+                var advisor = typeof(SpireAdvisor.Net.AdvisorClient).Assembly.Location;
+                var configured = SpireAdvisor.Entry.Server?.ModelsDir
+                    ?? Path.Combine(dataDirectory, "..", "SpireAdvisor", "models");
                 decisions = new DecisionRecorder(dataDirectory,
-                    Path.Combine(dataDirectory, "..", "SpireAdvisor", "models"));
+                    AdvisorModelPaths.Capture(Path.GetDirectoryName(advisor)!, configured));
             }
             catch (Exception error)
             {
@@ -144,7 +147,6 @@ public static class Entry
 
 internal sealed class ReviewWorker : IDisposable
 {
-    public const string AllTargets = "*";
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
     private readonly string _bridge;
     private readonly string _python;
@@ -283,6 +285,7 @@ internal sealed class ReviewWorker : IDisposable
                 _priorityPath = priority;
             }
             start.Environment["PYTHONIOENCODING"] = "utf-8";
+            AdvisorModelPaths.Apply(start);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             deadline.CancelAfter(TimeSpan.FromSeconds(60));
             using var process = new Process { StartInfo = start };
@@ -300,7 +303,6 @@ internal sealed class ReviewWorker : IDisposable
                 if (run is not null)
                 {
                     DateTime lastPreview = default;
-                    string lastProgress = "";
                     while (!exit.IsCompleted)
                     {
                         await Task.WhenAny(exit, Task.Delay(180, deadline.Token)).ConfigureAwait(false);
@@ -311,13 +313,6 @@ internal sealed class ReviewWorker : IDisposable
                             File.WriteAllText(cancel, "stop");
                             stopping = true;
                             deadline.CancelAfter(TimeSpan.FromSeconds(120));
-                        }
-                        // A whole run can contain dozens of separate card menus.
-                        // Keep the stall timeout without cutting off a progressing batch.
-                        if (!stopping && displayedPreview && deepSource == AllTargets && Progress != lastProgress)
-                        {
-                            lastProgress = Progress;
-                            deadline.CancelAfter(TimeSpan.FromMinutes(15));
                         }
                         var timestamp = File.GetLastWriteTimeUtc(preview);
                         if (timestamp == lastPreview || !File.Exists(preview))
@@ -488,6 +483,7 @@ internal sealed partial class ReviewView : IDisposable
         _font = CreateFont();
         _layer = new CanvasLayer { Layer = 115, Name = "SpireReviewInGame" };
         _tree.Root.AddChild(_layer);
+        _layer.AddToGroup(PracticeSandbox.ReviewInputGroup);
         _open = Button("尖塔复盘  F4");
         _layer.AddChild(_open);
         _open.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.TopRight);
@@ -919,9 +915,12 @@ internal sealed partial class ReviewView : IDisposable
                 text.AddThemeConstantOverride("line_spacing", 3);
                 answer.AddChild(text);
             }
-            AddParagraph("A：" + item.Answer, 17, Ink);
-            if (item.Note != null) AddParagraph(item.Note, 15, Muted);
-            if (item.AfterNote != null) AddParagraph(item.AfterNote, 17, Ink);
+            for (var i = 0; i < item.Sections.Length; i++)
+            {
+                var (text, note) = item.Sections[i];
+                AddParagraph(i == 0 ? "A：\n" + text : text, 17, Ink);
+                if (note != null) AddParagraph("* " + note, 15, Muted);
+            }
             if (item.Example == ReviewHelp.Illustration.AiWeight) AddWeightExample(answer);
             if (item.Example == ReviewHelp.Illustration.ChoiceLoss) AddChoiceLossExample(answer);
             if (item.Example == ReviewHelp.Illustration.Legend) AddComparisonLegend(answer);
@@ -1383,6 +1382,13 @@ internal sealed partial class ReviewView : IDisposable
         _notes.Text = string.Join("  ", report.Warnings.Distinct().Take(2));
         _notes.TooltipText = string.Join("\n", report.Warnings.Distinct());
         _notes.Visible = _notes.Text.Length > 0;
+        // TickLab coalesces report and combat updates and waits for open menus
+        // to close. Calling Switch here would destroy the active dropdown.
+        if (preserveSelection && InLab && _lab.Visible && _run == _reviewedRun)
+        {
+            _dirty = true;
+            return;
+        }
         if (!preserveSelection)
             _sort.Select(0);
         Switch(_tab, preserveSelection ? _positionId : null,
@@ -2392,6 +2398,7 @@ internal sealed class Position
     [JsonPropertyName("room_reloaded")] public bool RoomReloaded { get; set; }
     public string Continuity { get; set; } = "";
     public string Model { get; set; } = "";
+    [JsonPropertyName("model_hash")] public string? ModelHash { get; set; }
     public string Chosen { get; set; } = "";
     public int Floor { get; set; }
     public int Round { get; set; }

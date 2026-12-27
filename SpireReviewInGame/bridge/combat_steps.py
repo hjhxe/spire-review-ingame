@@ -6,6 +6,8 @@ from collections import defaultdict
 from contextlib import ExitStack
 
 import combat_actions
+import combat_baseline
+import combat_diagnostics
 import combat_ledger
 from combat_ledger import key as _key
 import combat_observations
@@ -34,11 +36,11 @@ def _validate_span(action, phases):
 
 
 def _validated_frames(baseline, attempt, root, decoder):
-    """A successful takeover alone is insufficient: it skips shared serials."""
+    """Bind all committed inputs, including those sharing an Advisor observation."""
     actions = attempt["actions"]
     steps = baseline.get("stepFrames") or []
     end = attempt.get("end") or {}
-    gate = combat_replay.verify_baseline(baseline, attempt=attempt, frames_root=root, require_l3_match=True)
+    gate = combat_replay.verify_baseline(baseline, attempt=attempt, frames_root=root, require_l3_match=False)
     if not gate["ok"]:
         raise ValueError(gate["error"])
     if (end.get("hp") is None or type(end.get("won")) is not bool
@@ -48,8 +50,6 @@ def _validated_frames(baseline, attempt, root, decoder):
             or baseline.get("stepsRecorded") != len(actions)
             or baseline.get("hostSteps") != len(steps)):
         raise ValueError("战斗结果、实战操作数或重放帧数不一致")
-    if not any(gate["l3"].get(key) for key in ("matched", "trigger_resets", "skipped_shared")):
-        raise ValueError("缺少实战局面校验")
     schema = decoder.schema
     frames = []
     spans = []
@@ -76,6 +76,10 @@ def _validated_frames(baseline, attempt, root, decoder):
                     raise ValueError(f"第 {seq} 个操作的选牌阶段不符")
             elif verb != action["verb"].upper():
                 raise ValueError(f"第 {seq} 个操作与重放动作不符")
+            elif action.get("data") and verb in ("PLAY_CARD", "USE_POTION", "DISCARD_POTION"):
+                observed = combat_ledger.observed_input(frame, idx, schema, decoder.vocab())
+                if not combat_ledger.matches(action, {"_observed_input": observed}):
+                    raise ValueError(f"第 {seq} 个操作的卡牌、药水或目标与日志不符")
             frames.append(frame)
         span = range(start, len(frames))
         _validate_span(action, [steps[k].get("phase") for k in span])
@@ -126,7 +130,7 @@ def verify_gap_boundary(action, frame, row, path):
 
 
 def _verify_gap(plan, offsets, frames, spans, files, baseline):
-    """Missing serials have no left-hand Advisor frame. Require real evidence on the other side."""
+    """Diagnostic only. Explain why an older review would have rejected this gap."""
     first, right = offsets[0], offsets[-1] + 1
     if any(len(spans[i]) != 1 or "queuedFromPick" in plan.actions[i] for i in offsets):
         raise ValueError("选牌或排队操作缺少独立的决策边界")
@@ -153,6 +157,7 @@ def _verify_gap(plan, offsets, frames, spans, files, baseline):
 
 def _verify_group(offsets, frames, actions, anchor, files, *, anchors, steps, spans, decoder,
                   end_relic_verified=False):
+    """Diagnostic only. This observation check never establishes whether the game replay worked."""
     if offsets != list(range(offsets[0], offsets[-1] + 1)):
         raise ValueError("同一画面的操作顺序不连续")
     left, right = offsets[0], offsets[-1] + 1
@@ -206,33 +211,29 @@ def _render(decoder, folder, serial, frame, step, result, character):
     return row
 
 
-def _peek_steps(actions, frames, spans, anchors, files, verified):
-    """Only real choices advance Advisor. A ledger entry can also be a forced
-    preview or the execution of a potion already queued during selection."""
+def _peek_steps(actions, frames, spans, anchors, groups, steps):
+    """History follows committed choices, not the display lag of a counter."""
     peeks = set()
     for i, action in enumerate(actions):
         key = _key(action)
-        if key in verified:
-            offsets = verified[key]
-            if i == offsets[0] and len(offsets) > 1 and "queuedFromPick" in action:
-                peeks.add(spans[offsets[1]][0])
-            if i == offsets[0] and anchors[key]["automatic"]:
-                peeks.add(spans[i][-1])
+        offsets = groups.get(key)
+        if offsets and i != offsets[0]:
             continue
-        # A final choice serial sometimes refers to an auto confirmation
-        # absent from the host steps. Never skip the preceding manual pick.
+        if offsets and len(offsets) > 1 and "queuedFromPick" in action:
+            peeks.add(spans[offsets[1]][0])
+        # The host may contain only the manual pick, not the auto confirmation.
         k = spans[i][-1]
         if (anchors.get(key, {}).get("automatic") and frames[k].n_actions == 1
-                and key in files and frames[k].payload[64:] == files[key].read_bytes()[64:]):
+                and steps[k].get("phase") != "pick"):
             peeks.add(k)
     return peeks
 
 
-def _infer_step(name, seq, serial, model, k, frames, steps, contexts, backend, decoder, folder, character):
+def _infer_step(name, seq, serial, model, k, frames, steps, contexts, backend, decoder, folder, character, peek=False):
     frame = frames[k]
     try:
         previous = combat_replay.install_context(backend.engine, name, contexts[k])
-        result = backend.evaluate(frame, frame.payload, name, seq, previous, False, character)
+        result = backend.evaluate(frame, frame.payload, name, seq, previous, peek, character)
     finally:
         combat_replay.cleanup_context(backend.engine, name)
     if not result.get("model") or result["model"] != model:
@@ -242,46 +243,27 @@ def _infer_step(name, seq, serial, model, k, frames, steps, contexts, backend, d
     return row
 
 
-def _expand(anchor, offsets, attempt, frames, steps, spans, contexts, backend, decoder, folder, character, check):
-    # Commit the entire group together; a failed inference must not give one
-    # input credit for the combined effect of multiple actions.
-    serial = anchor["serial"]
-    first = dict(anchor, combat_seq=attempt["actions"][offsets[0]]["seq"])
-    i = spans[offsets[0]][-1]
-    queued = "queuedFromPick" in attempt["actions"][offsets[0]]
-    if any(attempt["actions"][j]["verb"] == "choice_result" for j in offsets[1:]):
-        raise ValueError("共享画面内缺少独立的选牌边界")
-    if first["automatic"]:
+def _reuse(plan, pos, anchor, frame, step, model, decoder, folder, character):
+    """For a matching observation, reuse the estimate but bind the actual host input."""
+    if (not anchor or anchor.get("model") != model or anchor.get("pwin") is None
+            or anchor.get("round") != step["turn"]):
+        return None
+    row = plan.resolved.get(pos) if pos is not None else anchor
+    if row and row.get("chosen") and (row.get("_chosen_index") == step["action"] or
+                (row["automatic"] and frame.n_actions == 1)):
+        return row
+    if anchor.get("automatic") and frame.n_actions == 1 and step["action"] == 0:
         schema = decoder.schema
-        name = review.action_label(frames[i], 0, schema, decoder.vocab(),
-                                   review.game_choice_titles(decoder.mod.parent.parent))
-        verb = frames[i].table(schema.Table.ACTIONS)[0][schema.ActionCol.VERB]
-        first.update(chosen=f"{name}（唯一可选）", decision_verb=schema.Verb(int(verb)).name, top=[])
-    elif not first["chosen"]:
-        result = anchor.get("_unmatched_result") or {}
-        formatted = _render(decoder, folder, serial, frames[i], steps[i], result, character)
-        for field in ("chosen", "top", "decision_verb", "used_potion", "identical_card", "_observed_input"):
-            if field in formatted:
-                first[field] = formatted[field]
-        first["verified_action"] = True
-    elif first.get("_chosen_index") != steps[i]["action"]:
-        raise ValueError("实选操作不一致")
-    expanded = [first]
-    for pos in offsets[1:]:
-        check()
-        seq = attempt["actions"][pos]["seq"]
-        i = spans[pos][0]
-        name = f"{anchor['id']}/action/{seq}"
-        extra = _infer_step(name, seq, serial, first["model"], i, frames, steps, contexts,
-                            backend, decoder, folder, character)
-        if queued and pos == offsets[1]:
-            if extra.get("decision_verb") != "USE_POTION":
-                raise ValueError("排队用药与操作不符")
-            # The user already queued this use. Show its execution, never
-            # score the automatic transition as another free decision.
-            extra.update(queued_execution=True, top=[], chosen=extra["used_potion"] + "（排队生效）")
-        expanded.append(extra)
-    return expanded
+        name = review.action_label(frame, 0, schema, decoder.vocab(), plan.names)
+        verb = frame.table(schema.Table.ACTIONS)[0][schema.ActionCol.VERB]
+        return dict(anchor, chosen=f"{name}（唯一可选）", decision_verb=schema.Verb(int(verb)).name, top=[])
+    result = anchor.get("_unmatched_result")
+    if result:
+        row = _render(decoder, folder, anchor["serial"], frame, step, result, character)
+        return dict(anchor, chosen=row["chosen"], top=row["top"], decision_verb=row["decision_verb"],
+                    _observed_input=row.get("_observed_input", {}), _chosen_index=step["action"],
+                    verified_action=True, **{k: row[k] for k in ("used_potion", "identical_card") if k in row})
+    return None
 
 
 def load_ledger(run, errors):
@@ -322,7 +304,7 @@ def recorded_action(journal, key, frame, actual, chosen):
     if frame.kind != schema.Kind.COMBAT:
         return actual, chosen
     # No distinct per-play observations are available in a shared group.
-    # Leave its first input unresolved until _verify_group proves both ends.
+    # Bind the first input once the replay has established its actual pre-state.
     picked = (match_combat_input(actions[0], frame, schema, journal.combat_vocab)
               if len(actions) == 1 else None)
     log = dict(actual)
@@ -381,67 +363,121 @@ def preview(ledger, rows, mod, *, journal=None):
     return combat_ledger.merge(rows, _plans(ledger, rows, mod), [], preview=True) if ledger else rows
 
 
-def _resolve(plan, attempt, groups, gaps, baseline, frames, spans, files, folders,
-             backend, decoder, character, check):
-    steps = baseline["stepFrames"]
-    anchors = plan.anchors
-    verified = {}
-    checked_gaps = []
+def _observation_notes(plan, attempt, groups, gaps, baseline, frames, spans, files, decoder):
+    """Keep the old rejection reasons for investigation, never for gating estimates."""
+    notes = []
     for key, offsets in groups.items():
-        check()
         try:
-            _verify_group(offsets, frames, attempt["actions"], anchors[key], files,
-                          anchors=anchors, steps=steps, spans=spans, decoder=decoder,
+            _verify_group(offsets, frames, attempt["actions"], plan.anchors[key], files,
+                          anchors=plan.anchors, steps=baseline["stepFrames"], spans=spans, decoder=decoder,
                           end_relic_verified=_end_relic_verified(attempt, baseline))
-            verified[key] = offsets
         except Exception as exc:
-            plan.failures.update(dict.fromkeys(offsets, str(exc)))
+            notes.append((offsets, str(exc) if isinstance(exc, ValueError) else "连续操作快照不可用"))
     for offsets in gaps:
-        check()
         try:
-            model = _verify_gap(plan, offsets, frames, spans, files, baseline)
-            checked_gaps.append((offsets, model))
+            _verify_gap(plan, offsets, frames, spans, files, baseline)
         except Exception as exc:
-            plan.failures.update(dict.fromkeys(offsets, str(exc)))
+            notes.append((offsets, str(exc) if isinstance(exc, ValueError) else "相邻快照不可用"))
+    return notes
 
-    missing = {spans[i][0] for offsets in verified.values() for i in offsets[1:]}
-    missing.update(spans[i][0] for offsets, _ in checked_gaps for i in offsets)
-    peeks = _peek_steps(attempt["actions"], frames, spans, anchors, files, verified)
-    contexts = combat_replay.build_turn_contexts(
-        backend.engine, steps, capture_steps=missing, peek_steps=peeks) if missing else {}
-    for key, offsets in verified.items():
+
+def _pick_before_confirmation(plan, ref, anchor, step):
+    """The host can finish on the last pick while the ledger references the following confirmation."""
+    if step.get("phase") != "pick" or anchor.get("kind") != "CARDSELECT":
+        return None
+    previous = ref[0], ref[1] - 1
+    pick = plan.anchors.get(previous)
+    if not pick or previous in plan.by_key or pick.get("kind") != "CARDSELECT":
+        return None
+    pick = plan.auxiliary.get(pick["id"], pick)
+    if (pick.get("observation") or pick.get("_picker") != anchor.get("_picker")
+            or pick.get("round") != step["turn"] or pick.get("_selected_count") != step["substep"]
+            or anchor.get("_selected_count") != step["substep"] + 1):
+        return None
+    # Keep the committed id/serial for practice and the ledger. The adjacent
+    # scan describes the very same click, not another action in the timeline.
+    plan.consumed.add(pick["id"])
+    return previous, pick
+
+
+def _resolve(plan, attempt, groups, gaps, baseline, frames, spans, files, folders,
+             backend, decoder, character, check, model):
+    """Choose one estimate for each committed input, even without any usable observation."""
+    actions, steps = attempt["actions"], baseline["stepFrames"]
+    notes = _observation_notes(plan, attempt, groups, gaps, baseline, frames, spans, files, decoder)
+    peeks = _peek_steps(actions, frames, spans, plan.anchors, groups, steps)
+    pending = {}
+    comparisons = {}
+    folder = folders.get(plan.session) or review.ADVISOR / "frames" / plan.session
+    for i, action in enumerate(actions):
         check()
+        ref = _key(action)
+        anchor = plan.anchors.get(ref)
+        # One observation can only describe the first input of a shared group.
+        first = plan.by_key[ref][0] == i
+        k = spans[i][-1]
+        frame, step = frames[k], steps[k]
+        reason = detail = None
+        if first and anchor:
+            try:
+                pick = _pick_before_confirmation(plan, ref, anchor, step)
+                observed, source = pick or (ref, anchor)
+                if pick:
+                    comparisons[i] = (anchor["serial"], "选牌起点与确认画面不同")
+                raw = files[observed].read_bytes()
+                if raw[12:20] == frame.payload[12:20] and raw[64:] == frame.payload[64:]:
+                    row = _reuse(plan, None if pick else i, source, frame, step, model, decoder, folder, character)
+                    if row and combat_ledger.matches(action, row):
+                        plan.resolved[i] = dict(row, id=anchor["id"], serial=anchor["serial"]) if pick else row
+                        continue
+                    reason = "实战估值或选择记录不可复用"
+                else:
+                    reason = "实战快照与重放局面不同"
+                    detail = combat_diagnostics.describe(frame, raw, decoder)
+                    comparisons[i] = (observed[1], detail)
+            except Exception:
+                reason = "实战快照或估值不可用"
+        elif not anchor:
+            reason = "缺少独立实战快照"
+
+        # A stale live value must never survive failure of the replacement estimate.
+        plan.resolved.pop(i, None)
+        name = (anchor["id"] if first else f"{anchor['id']}/action/{action['seq']}") if anchor else plan.identity(i)
+        pending[i] = (k, name, anchor["serial"] if anchor else 0, reason, detail)
+
+    contexts = combat_replay.build_turn_contexts(
+        backend.engine, steps, capture_steps={v[0] for v in pending.values()}, peek_steps=peeks) if pending else {}
+    for i, (k, name, serial, reason, detail) in pending.items():
+        check()
+        a = actions[i]
         try:
-            expanded = _expand(anchors[key], offsets, attempt, frames, steps, spans, contexts, backend,
-                               decoder, folders[key[0]], character, check)
-            if any(row.get("pwin") is None or not combat_ledger.matches(plan.actions[i], row)
-                   for i, row in zip(offsets, expanded, strict=True)):
-                raise ValueError("实战操作或估值无法核实")
-            plan.resolved.update(zip(offsets, expanded))
+            row = _infer_step(name, a["seq"], serial, model, k, frames, steps, contexts,
+                              backend, decoder, folder, character, k in peeks)
+            if row.get("pwin") is None or not combat_ledger.matches(a, row):
+                raise ValueError("重放动作与实战操作不一致")
+            row.update(won=plan.won, automatic=k in peeks)
+            if i and "queuedFromPick" in actions[i - 1] and a["verb"] == "use_potion":
+                row.update(queued_execution=True, top=[], chosen=row["used_potion"] + "（排队生效）")
+            plan.resolved[i] = row
         except Exception as exc:
-            plan.failures.update(dict.fromkeys(offsets, str(exc)))
-    for offsets, model in checked_gaps:
-        # Do not publish a partial sequence or attribute its combined change to one action.
-        batch = {}
-        try:
-            for i in offsets:
-                check()
-                a = plan.actions[i]
-                row = _infer_step(plan.identity(i), a["seq"], 0, model, spans[i][0], frames, steps,
-                                  contexts, backend, decoder, folders[plan.session], character)
-                if not combat_ledger.matches(a, row):
-                    raise ValueError("重放动作与实战操作不一致")
-                row["won"] = plan.won  # The room host starts its own episode counter.
-                batch[i] = row
-            plan.resolved.update(batch)
-        except Exception as exc:
-            plan.failures.update(dict.fromkeys(offsets, str(exc)))
+            plan.failures[i] = str(exc)
+        if reason:
+            combat_diagnostics.record(attempt, "逐手估值", [a["seq"]], reason,
+                                      "按重放局面估值成功" if i in plan.resolved else "模型估值失败",
+                                      detail=detail)
+    for offsets, reason in notes:
+        right = offsets[-1] + 1
+        serial, detail = comparisons.get(right, comparisons.get(offsets[0], (None, None)))
+        resolved = all(i in plan.resolved for i in offsets)
+        combat_diagnostics.record(attempt, "连续操作", [actions[i]["seq"] for i in offsets], reason,
+                                  "已按重放顺序取得逐手估值" if resolved else "有操作未取得估值",
+                                  serial=serial, detail=detail)
 
 
 def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, backend=None,
              desktop=False, replay_dir=None, check=lambda: None, ledger=None, journal=None,
              entries_by_folder=None):
-    """Only start a replay host when a committed input lacks a reliable observation."""
+    """Replay each committed battle first. Observations can save inference, never veto it."""
     import bridge
 
     if ledger is None:
@@ -463,8 +499,12 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
         for plan in plans:
             check()
             floor, attempt, anchors = plan.floor, plan.attempt, plan.anchors
-            if plan.invalid or not mod or not anchors:
+            if plan.invalid or not mod:
                 continue
+            for action in plan.actions:
+                if _key(action) in getattr(journal, "conflicts", ()):
+                    combat_diagnostics.record(attempt, "逐手估值", [action["seq"]], "Advisor 识别的操作与游戏提交不同",
+                                              "使用战斗操作日志中的实选")
             try:
                 if decoder is None:
                     decoder = review.RecordingBackend(mod)
@@ -476,13 +516,14 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
                 edits = combat_observations.classify(attempt, anchors, files, decoder, render_pick)
                 plan.auxiliary = {name: changed[0] for name, changed in edits.items()}
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, IndexError) as exc:
-                errors.append(f"第 {floor} 层自动变化或选牌过程无法核实（{exc}）。")
                 if decoder is None:
+                    errors.append(f"第 {floor} 层无法读取重放局面（{exc}）。")
                     continue
+                combat_diagnostics.record(attempt, "选牌", [], "无法还原选牌观测", "继续使用战斗操作日志")
             try:
                 groups = plan.anchored_gaps()
                 gaps = list(plan.gaps())
-                if not groups and not gaps:
+                if not groups and not gaps and journal is None:
                     continue
                 if not archive or not room_replay.available(run, replay_dir):
                     raise ValueError("缺少存档或重放引擎")
@@ -505,12 +546,11 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
                     else:
                         worker = combat_replay.CombatReplayClient(*config)
                     stack.callback(worker.close)
-                    worker.start()
                     client = worker
                 for save in candidates:
                     check()
-                    baseline, _ = client.run_baseline(
-                        save, attempt["actions"], capture_frames=True, flags=int(engine.model.reset_flags),
+                    baseline, _ = combat_baseline.run(
+                        client, save, attempt, flags=int(engine.model.reset_flags),
                         event_choice_keys=bridge._extract_event_choice_keys(run, floor),
                         disabled_melted=bridge._extract_disabled_melted(save, attempt))
                     try:
@@ -520,7 +560,10 @@ def complete(run, rows, errors, mod, advisor, sessions, character, progress, *, 
                         if save == candidates[-1]:
                             raise
                 _resolve(plan, attempt, groups, gaps, baseline, frames, spans, files, folders,
-                         backend, decoder, character, check)
+                         backend, decoder, character, check, engine.model.ckpt_path.stem)
             except Exception as exc:
-                plan.failures.update(dict.fromkeys(set(range(len(plan.actions))) - plan.resolved.keys(), str(exc)))
+                missing = set(range(len(plan.actions))) - plan.resolved.keys()
+                plan.failures.update(dict.fromkeys(missing, str(exc)))
+                if not missing:
+                    errors.append(f"第 {floor} 层战斗重放失败，已保留原逐手记录（{exc}）。")
     return combat_ledger.merge(rows, plans, errors)

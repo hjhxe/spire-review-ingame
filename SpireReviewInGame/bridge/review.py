@@ -17,6 +17,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from advisor_models import SpireNetBackend
 import combat_actions
 import reward_actions
 
@@ -284,65 +285,6 @@ def picked_actions(root, sessions):
                 if isinstance(item, dict) and item.get("game") in names:
                     rows[(item["game"], item.get("step"), kind_key(item.get("kind", "")))].append(item)
     return rows
-
-
-class SpireNetBackend:
-    def __init__(self, mod, models):
-        if mod is None:
-            raise RuntimeError("缺少已安装的 SpireAdvisor。")
-        sys.path.insert(0, str(mod / "server"))
-        from infer import AdvisorEngine
-        from spire.proto import parse_frame
-        from spire import schema
-        import torch
-
-        self.engine_type = AdvisorEngine
-        import decision_results
-        self.live = decision_results.Results(OUTPUT)
-        self.parse = parse_frame
-        self.schema = schema
-        self.mod = mod
-        self.models = models
-        self.engine = None
-        self.checkpoints = sorted(models.glob("*.pt"))
-        if not self.checkpoints:
-            raise RuntimeError("没有找到 SpireNet 的 .pt 权重。")
-        torch.set_num_threads(min(4, max(1, (os.cpu_count() or 2) // 2)))
-
-    def decode(self, data):
-        return self.parse(data)
-
-    def prepare(self, expected):
-        if self.engine is None:
-            preferred = next((p for p in self.checkpoints if p.name.upper().startswith(expected + "-")), None)
-            self.engine = self.engine_type(
-                preferred or self.checkpoints[0], device="cpu", vocab_dir=self.mod / "vocab",
-                models_dir=self.models, auto_switch_models=True,
-            )
-        return self.engine
-
-    def recorded_result(self, folder, frame, tracker, serial, previous, automatic, expected):
-        import decision_results
-        engine = self.prepare(expected)
-        checkpoint = engine.model.ckpt_path
-        if not checkpoint.name.upper().startswith(expected + "-"):
-            return None
-        result = self.live.lookup(folder.name, serial, frame, automatic, checkpoint)
-        if result and decision_results.observe(engine, tracker, frame, previous, automatic, result, self.schema):
-            return result
-        return None
-
-    def evaluate(self, frame, payload, session, serial, previous, automatic, expected):
-        self.prepare(expected)
-        result = self.engine.infer(
-            req_id=serial, game=session, frame_bytes=payload, prev_action=previous, peek=automatic,
-        )
-        if not result.get("ok") or result.get("character_mismatch"):
-            return {"notes": result.get("error") or "模型角色与局面不符"}
-        return result
-
-    def vocab(self):
-        return self.engine.model.vocab if self.engine is not None else None
 
 
 class JsonBackend:
@@ -1061,6 +1003,10 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                     origin["estimates"] = finish_scores(work)
             live = None
             peek = automatic or (plan is not None and plan.frames[folder.name, serial].get("peek", False))
+            # Returning to an open selection keeps the Advisor history, but the player
+            # can still pick another card. Keep peek for inference only.
+            if plan is not None and game[schema.G.IN_COMBAT] and kind == "CARDSELECT" and frame.n_actions > 1:
+                automatic = False
             try:
                 if hasattr(backend, "recorded_result") and (plan is None or (folder.name, serial) not in plan.synthetic):
                     live = backend.recorded_result(folder, frame, tracker, serial, previous, peek, expected)
@@ -1186,6 +1132,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                 chosen=chosen_label, gold=int(seat[schema.SeatCol.GOLD]) if seat is not None else None,
                 top=top, context=context, **mark,
             )
+            if result.get("model_hash") and model != RECORDED_MODEL:
+                row["model_hash"] = result["model_hash"]
             if kind == "POTION":
                 # The action can share an observation with the preceding purchase's result.
                 row["screen_kind"] = screen_kind
@@ -1426,6 +1374,10 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
     if rows and rows[0]["floor"] > 1:
         warnings.append(f"最早可用的录制在第 {rows[0]['floor']} 层。")
     rows, restarted = review_path(rows, journal=journal)
+    # Workers can start at different times. Never combine estimates from two
+    # versions of the same character's model into a single-player report.
+    if len({r["model_hash"] for r in rows if r.get("model_hash")}) > 1:
+        raise RuntimeError("分析期间模型权重发生变化，请重新分析。")
     # Report missing choice results only after rollback has selected the final
     # path. Abandoned choices and preserved result-only boundaries are not errors.
     for row in rows:

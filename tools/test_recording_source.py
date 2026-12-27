@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -181,6 +182,36 @@ class RecordingSourceTests(unittest.TestCase):
         self.assertTrue(report["from_cache"])
         self.assertEqual(report["title"], "report 24")
         self.assertEqual(before, old.read_bytes())
+
+    def test_seeded_custom_report_retries_only_when_replay_is_available(self):
+        import bridge
+        import progressive
+
+        self.run.update(game_mode="standard", is_custom_game=True, ascension=0, modifiers=[])
+        self.path.write_text(json.dumps(self.run), encoding="utf8")
+        self.name = recordings.report_name(self.path)
+        path = self.cache(recordings.BUCKET[recordings.CURRENT], recordings.CURRENT_FORMAT)
+        saved = dict(json.loads(path.read_bytes()), room_replay_revision=bridge.room_replay.REVISION)
+        path.write_text(json.dumps(saved), encoding="utf8")
+        args = SimpleNamespace(run=self.path, progressive=True, refresh=False, source=self.source(),
+                               preview=self.home / "preview", priority=self.home / "priority")
+        with patch.object(bridge.review, "OUTPUT", self.root), \
+                patch.object(bridge.review, "list_runs", return_value=[self.path]), \
+                patch.object(bridge.review, "search_game", return_value=None), \
+                patch.object(bridge.room_replay, "available", return_value=False) as available, \
+                patch.object(progressive, "analyze", side_effect=RuntimeError("interrupted")) as analyze:
+            self.assertEqual(bridge.run_list()["runs"][0]["saved_format"], recordings.CURRENT_FORMAT)
+            self.assertTrue(bridge.analyze_run(args, lambda _: None)["from_cache"])
+            available.return_value = True
+            self.assertEqual(bridge.run_list()["runs"][0]["saved_format"], 0)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                bridge.analyze_run(args, lambda _: None)
+            self.assertEqual(json.loads(path.read_bytes()), saved)
+            path.write_text(json.dumps(dict(saved, is_custom_game=True)), encoding="utf8")
+            args.source = self.source()
+            self.assertEqual(bridge.run_list()["runs"][0]["saved_format"], recordings.CURRENT_FORMAT)
+            self.assertTrue(bridge.analyze_run(args, lambda _: None)["from_cache"])
+            analyze.assert_called_once()
 
 
 if __name__ == "__main__":

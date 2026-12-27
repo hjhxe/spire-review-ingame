@@ -68,14 +68,14 @@ def _victory(run, floor, attempt, journal):
     raise ValueError("未核实最终首领战的结算")
 
 
-def _estimate(observed, replay, steps, floor, victory):
+def _reward(replay, floor, victory):
     hp = (replay.get("finalSnapshot") or {}).get("hp")
     won = replay.get("combatWon")
     if (not replay.get("combatFinished") or type(won) is not bool
             or type(hp) is not int or won != (hp > 0)):
         raise ValueError("战斗结果与剩余生命不符")
     if not won or victory:
-        return float(won)
+        return None
 
     from spire import schema
     from spire.proto import parse_frame
@@ -89,11 +89,43 @@ def _estimate(observed, replay, steps, floor, victory):
             or frame.gvals[schema.G.TOTAL_FLOOR] != floor or len(seats) != 1
             or int(seats[0, schema.SeatCol.HP]) != hp):
         raise ValueError("战后奖励画面与结算不符")
+    return raw
+
+
+def _same_inputs(player, actions, frames, player_reward, ai_reward):
+    """Compare all inputs to the reward estimate, including the tracker's history."""
+    if player_reward is None or ai_reward is None or len(player) != len(actions):
+        return False
+    from spire import schema
+    clock = int(schema.H.HOST_US) * 4
+
+    def same_frame(left, right):
+        # Only the host's encoding duration may differ. Keep episode and step IDs.
+        return (len(left) == len(right) >= clock + 4 and left[:clock] == right[:clock]
+                and left[clock + 4:] == right[clock + 4:])
+
+    if not same_frame(player_reward, ai_reward):
+        return False
+    for step, (turn, row), raw in zip(player, actions, frames):
+        if (step.get("turn"), step["action"]) != (turn, row):
+            return False
+        try:
+            recorded = base64.b64decode(step.get("frame"), validate=True)
+        except (TypeError, ValueError):
+            return False
+        if not same_frame(recorded, raw):
+            return False
+    return True
+
+
+def _estimate(observed, replay, steps, raw):
+    if raw is None:
+        return float(replay["combatWon"])
 
     # Snapshot precisely before this observation, using only this branch's history.
     engine = observed.engine
     boundary = len(steps)
-    frames = steps + [dict(frame=encoded, action=-1)]
+    frames = steps + [dict(frame=replay["rewardFrame"], action=-1)]
     context = combat_replay.build_turn_contexts(engine, frames, capture_steps={boundary})[boundary]
     game = "post-combat-" + uuid.uuid4().hex
     try:
@@ -121,9 +153,14 @@ def compare(run, floor, attempt, journal, baseline, takeover, observed):
             or [s["action"] for s in player] != baseline.get("resolvedHostActions")
             or baseline.get("openingDigest") != hashlib.sha256(observed.frames[0][64:]).hexdigest().upper()):
         raise ValueError("双方开局、模型或操作序列未核实")
-    ai = [dict(turn=t, action=row, frame=base64.b64encode(raw).decode("ascii"))
-          for (t, row), raw in zip(actions, observed.frames)]
     victory = _victory(run, floor, attempt, journal)
-    return dict(attempt=attempt["attempt"], victory=victory,
-                player=_estimate(observed, baseline, player, floor, victory),
-                ai=_estimate(observed, takeover, ai, floor, victory))
+    player_reward = _reward(baseline, floor, victory)
+    player_score = _estimate(observed, baseline, player, player_reward)
+    ai_reward = _reward(takeover, floor, victory)
+    if journal is not None and _same_inputs(player, actions, observed.frames, player_reward, ai_reward):
+        ai_score = player_score
+    else:
+        ai = [dict(turn=t, action=row, frame=base64.b64encode(raw).decode("ascii"))
+              for (t, row), raw in zip(actions, observed.frames)]
+        ai_score = _estimate(observed, takeover, ai, ai_reward)
+    return dict(attempt=attempt["attempt"], victory=victory, player=player_score, ai=ai_score)

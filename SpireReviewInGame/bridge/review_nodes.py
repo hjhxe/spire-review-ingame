@@ -52,6 +52,8 @@ def _point(before, after, label, kind):
         if before.get("actual_win") is not None:
             result["pwin"] = before["actual_win"]
             result["model"] = before["model"]
+            if before.get("model_hash"):
+                result["model_hash"] = before["model_hash"]
     return result
 
 

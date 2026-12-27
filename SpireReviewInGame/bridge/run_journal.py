@@ -101,6 +101,8 @@ class Journal:
         self.order = {}
         self.unsafe = set()
         ids = set()
+        self.combat_frames = set()
+        combat_floor = None
         for i, event in enumerate(self.events):
             event["_order"] = i
             kind = event["type"]
@@ -111,6 +113,9 @@ class Journal:
                     raise JournalError("主线中存在重复或无法核对的观测编号。")
                 self.frames[key] = event
                 self.order[key] = i
+                if (event.get("kind") == "COMBAT" or
+                        (event.get("kind") == "CARDSELECT" and combat_floor == event.get("floor"))):
+                    self.combat_frames.add(key)
             elif kind == "action":
                 action_id = event.get("id")
                 if type(event.get("act")) is not int or event["act"] < 0:
@@ -130,7 +135,12 @@ class Journal:
                     raise JournalError("战斗尝试标识缺失。")
                 self.attempts[event["floor"]].append(event["attempt"])
                 self.order["combat_begin", event["attempt"]] = i
+                combat_floor = event["floor"]
+            elif kind == "combat_end":
+                combat_floor = None
             elif kind in ("load", "save"):
+                if kind == "load":
+                    combat_floor = None
                 self.saves.append(event)
             elif kind == "gap":
                 floor = event.get("floor") or 0
@@ -155,6 +165,48 @@ class Journal:
         if message not in self.warnings:
             self.warnings.append(message)
 
+    def _verified_rewrite(self, previous, event):
+        """Older recorders archived the game's reload write without a save cursor."""
+        from room_replay import ENGINE, archive_for, reload_hash
+
+        first = previous[0]
+        if (first["type"] != "load" or "tracksReloadWrites" in first
+                or any(e["type"] in ("save", "gap", "end") for e in previous)
+                or any(first.get(k) != event.get(k) for k in ("seed", "start", "act", "floor"))):
+            return False
+        folder = archive_for(dict(seed=event["seed"], start_time=event["start"]), root=self.root)
+        if not folder:
+            return False
+
+        def archived(digest):
+            for path in folder.glob(f"*-{digest[:24]}.save"):
+                payload = path.read_bytes()
+                if hashlib.sha256(payload).hexdigest().upper() == digest:
+                    return payload
+            return None
+
+        try:
+            source = archived(first["checkpoint"].upper())
+            target = event["checkpoint"].upper()
+            if not source or not archived(target):
+                return False
+            saved = json.loads(source)
+            if (saved["start_time"] != event["start"] or saved["rng"]["seed"] != event["seed"]
+                    or saved["current_act_index"] != event["act"] or len(saved["players"]) != 1
+                    or sum(map(len, saved["map_point_history"])) != event["floor"]
+                    or type(saved["num_reloads"]) is not int or saved["num_reloads"] < 0):
+                return False
+        except (OSError, ValueError, TypeError, LookupError, RecursionError):
+            return False
+        try:
+            actual = reload_hash(ENGINE, source)
+        except (OSError, RuntimeError, ValueError) as exc:
+            reason = str(exc).strip() or type(exc).__name__
+            raise JournalError(f"读档自动保存校验失败，{reason}") from exc
+        if not valid_hash(actual):
+            raise JournalError("读档自动保存校验失败，重放程序返回的存档摘要无效。")
+        return actual.upper() == target
+
     def _lineage(self, records):
         streams = {}
         saves = defaultdict(list)
@@ -174,14 +226,21 @@ class Journal:
                     checkpoint = event.get("checkpoint")
                     if not valid_hash(checkpoint):
                         raise JournalError("未记录实际加载的存档，无法核实读档分支。")
-                    candidates = saves[checkpoint.upper()]
-                    if event.get("parentStream"):
-                        candidates = [s for s in candidates
-                                      if (s["stream"], s["through"]) == (event["parentStream"], event.get("through"))]
-                    if len({(s["stream"], s["through"]) for s in candidates}) != 1:
+                    cursors = {(s["stream"], s["through"]) for s in saves[checkpoint.upper()]}
+                    parent, through = event.get("parentStream"), event.get("through")
+                    if parent is not None or through is not None:
+                        if not isinstance(parent, str) or not positive(through):
+                            raise JournalError("读档缺少唯一、有效的父分支位置。")
+                        cursors &= {(parent, through)}
+                    elif not cursors and head and self._verified_rewrite(streams[head], event):
+                        # Only the preceding load is retained. Never infer a
+                        # cursor from a matching floor, timestamp or file name.
+                        prior = streams[head][0]["checkpoint"].upper()
+                        cursors = {(name, 1) for name, chain in streams.items()
+                                   if chain[0]["type"] == "load" and chain[0]["checkpoint"].upper() == prior}
+                    if len(cursors) != 1:
                         raise JournalError("读档找不到唯一的保存位置，已停止合并分支。")
-                    parent = candidates[-1]
-                    parents[stream] = parent["stream"], parent["through"]
+                    parents[stream] = cursors.pop()
                     self.reloads.append(event.get("floor", 0))
                 elif streams:
                     raise JournalError("同一局有多个独立起点，无法确认主线。")
@@ -345,5 +404,8 @@ class Journal:
                 results.append((path, sn, event.get("kind", ""), bool(event.get("peek"))))
                 break
             else:
-                self.warn(f"第 {event.get('floor', 0)} 层存在未取得的决策画面。")
+                # A missing combat observation is recoverable from the committed inputs.
+                # The battle pass records the gap and reports any actual failure.
+                if (session, sn) not in self.combat_frames:
+                    self.warn(f"第 {event.get('floor', 0)} 层存在未取得的决策画面。")
         return results

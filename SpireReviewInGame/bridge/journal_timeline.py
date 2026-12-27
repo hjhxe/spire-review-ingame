@@ -103,7 +103,8 @@ def _decode(plan, ledger, folder, backend, vocab, check):
                 raise ValueError("局面内容已变化")
             result[key] = (frame, (path, sn, name, auto))
         except (ValueError, OSError, KeyError, IndexError) as exc:
-            plan.warn(f"第 {meta['floor']} 层画面校验失败（{exc}）。")
+            if key not in plan.combat_frames:
+                plan.warn(f"第 {meta['floor']} 层画面校验失败（{exc}）。")
     return result
 
 
@@ -561,16 +562,17 @@ def report_summary(plan, report, complete):
     choices = [p for p in report["points"] if p.get("review_kind") in ("choice", "route")]
     valued = sum(review.complete_alternatives(p) for p in choices)
     unresolved = sum(row.get("observation") == "journal_only" for row in report["decisions"])
+    conflicts = plan.conflicts.difference(getattr(plan, "combat_inputs", ()))
     report["journal"] = dict(committed=len(plan.actions), matched=len(plan.bindings), missing=len(plan.missing),
                              unverified=unresolved, recovered=len(plan.restored), replayed=len(plan.synthetic),
-                             discarded=plan.discarded, conflicts=len(plan.conflicts), choices=len(choices), valued=valued,
+                             discarded=plan.discarded, conflicts=len(conflicts), choices=len(choices), valued=valued,
                              reloads=len(plan.reloads), after_victory=plan.after_victory)
     warnings = report["warnings"]
     warnings.extend(w for w in plan.warnings if w not in warnings)
     if plan.reloads:
         warnings.append(f"读档 {len(plan.reloads)} 次，已排除 {plan.discarded} 次放弃的局外操作。")
-    if plan.conflicts:
-        warnings.append(f"{len(plan.conflicts)} 次操作与 Advisor 的动作记录不同，按已核实的游戏操作处理。")
+    if conflicts:
+        warnings.append(f"{len(conflicts)} 次操作与 Advisor 的动作记录不同，按已核实的游戏操作处理。")
     if unresolved:
         warnings.insert(0, f"{unresolved} 次操作已保留，但局面或结算未核实，未计入损失排行。")
     if complete:
