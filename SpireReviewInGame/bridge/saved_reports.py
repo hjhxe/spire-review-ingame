@@ -6,16 +6,17 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import recording_source
 import review
 
 
-FORMAT = 12
+FORMAT = recording_source.CURRENT_FORMAT
 
 
 def path_for(run):
     with run.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return review.OUTPUT / "reports" / f"{digest}.json"
+    return review.OUTPUT / "reports" / "battle-inventory" / f"{digest}.json"
 
 
 def has_model_estimates(report):
@@ -30,7 +31,7 @@ def load(path):
         return None
     if (not isinstance(data, dict) or data.get("cache_format") != FORMAT
             or not isinstance(data.get("saved_at"), str)
-            or not all(isinstance(data.get(key), list) for key in ("points", "decisions", "combat_drops", "model", "warnings"))
+            or not all(isinstance(data.get(key), list) for key in ("points", "decisions", "model", "warnings"))
             or not has_model_estimates(data)):
         return None
     return {**data, "from_cache": True}

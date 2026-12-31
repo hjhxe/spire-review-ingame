@@ -55,29 +55,33 @@ internal sealed class ReplayCheckpointRecorder : IDisposable
 
     private static void AfterWrite(string __0, byte[] __1)
     {
-        if (IsRunSave(__0))
-            Volatile.Read(ref _active)?.Enqueue(__1);
+        if (!PracticeSandbox.IsIsolated && IsRunSave(__0))
+            Volatile.Read(ref _active)?.Enqueue(__1, RunJournal.CurrentSave);
     }
 
     private static void AfterWriteAsync(string __0, byte[] __1, Task __result)
     {
         var recorder = Volatile.Read(ref _active);
-        if (recorder is null || !IsRunSave(__0))
+        if (recorder is null || PracticeSandbox.IsIsolated || !IsRunSave(__0))
             return;
         if (__result.IsCompletedSuccessfully)
         {
-            recorder.Enqueue(__1);
+            recorder.Enqueue(__1, RunJournal.CurrentSave);
             return;
         }
         _ = __result.ContinueWith(static (_, state) =>
         {
-            var (owner, payload) = ((ReplayCheckpointRecorder, byte[]))state!;
-            owner.Enqueue(payload);
-        }, (recorder, __1), CancellationToken.None,
+            var (owner, payload, write) = ((ReplayCheckpointRecorder, byte[], RunJournal.SaveWrite?))state!;
+            owner.Enqueue(payload, write);
+        }, (recorder, __1, RunJournal.CurrentSave), CancellationToken.None,
             TaskContinuationOptions.OnlyOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    private void Enqueue(byte[] payload) => _pending.Writer.TryWrite(payload);
+    private void Enqueue(byte[] payload, RunJournal.SaveWrite? write)
+    {
+        RunJournal.Saved(write, payload);
+        _pending.Writer.TryWrite(payload);
+    }
 
     private async Task WritePending()
     {

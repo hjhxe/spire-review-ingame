@@ -1,10 +1,12 @@
 """A reload replaces only the branch proven superseded by recorded state."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
 import review
+import saved_reports
 
 
 def row(session, serial, state, *, kind="EVENT", floor=4, step=None, chosen="choose", combat=False, round=0):
@@ -15,6 +17,22 @@ def row(session, serial, state, *, kind="EVENT", floor=4, step=None, chosen="cho
 
 
 class ReloadTests(unittest.TestCase):
+    def test_report_round_trip_preserves_hand_values_and_only_current_sections(self):
+        start = row("x", 1, "before", floor=1, combat=True, round=1)
+        end = dict(row("x", 2, "after", floor=1, combat=True, round=1), pwin=.5)
+        result = review.assemble_report({}, Path("test.run"), [], [], [start, end], [])
+        self.assertEqual(set(result), {"title", "result", "date", "version", "character", "points",
+                                      "history", "decisions", "battles", "warnings", "rewards",
+                                      "live_results", "reconstructed_steps", "model", "sessions",
+                                      "combat_actions", "unvalued_actions"})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            saved_reports.save(path, result)
+            data = saved_reports.load(path)
+        self.assertTrue(data["from_cache"])
+        self.assertEqual(data["decisions"][0]["action_after_pwin"], .5)
+        self.assertEqual(data["decisions"][0]["pwin"], .8)
+
     def test_choice_failures_precede_other_warnings_and_exclude_room_anchors(self):
         first = row("a", 1, "entered", floor=25)
         first.update(choice_status="completed", decision_verb="CHOOSE_OPTION", choice_result="a:2",
@@ -34,7 +52,8 @@ class ReloadTests(unittest.TestCase):
         route = dict(point, review_kind="route", review_source="a:1", floor=3,
                      choice_results=[dict(win=.4), dict(win=None)])
         uncertain = dict(point, comparison="uncertain", choice_results=[dict(win=.4), dict(win=.4)])
-        self.assertFalse(review.alternative_warning([point, uncertain, dict(failed, review_kind="shop")]))
+        self.assertFalse(review.alternative_warning([uncertain, dict(failed, review_kind="shop")]))
+        self.assertIn("1 个选择", review.alternative_warning([point, failed]))
         msg = review.alternative_warning([failed, route, failed])
         self.assertIn("2 个选择", msg)
         self.assertIn("第 3 层", msg)
@@ -97,6 +116,31 @@ class ReloadTests(unittest.TestCase):
         choices = [p for p in points if p.get("review_kind") == "choice"]
         self.assertEqual([p["review_label"] for p in choices], ["purchase A"])
         self.assertEqual((choices[0]["gold_before"], choices[0]["gold_after"]), (100, 90))
+
+    def test_purchase_result_is_the_shop_screen_before_potion_input(self):
+        from review_nodes import timeline
+        purchase = dict(row("s", 1, "purchase", kind="SHOP", chosen="买药水"),
+                        shop_purchase=True, choice_status="completed", choice_result="s:2",
+                        decision_verb="CHOOSE_OPTION", estimates=[dict(win=.4), dict(win=.6)])
+        for verb in ("USE_POTION", "DISCARD_POTION"):
+            with self.subTest(verb=verb):
+                potion = dict(row("s", 2, "potion", kind="POTION"), decision_verb=verb,
+                              screen_kind="SHOP", gold=50, pwin=.6)
+                leave = dict(row("s", 3, "exit", kind="SHOP"), decision_verb="PROCEED",
+                             gold=50, pwin=.7)
+                travel = dict(row("s", 4, "map", kind="MAP"), decision_verb="TRAVEL", gold=50)
+                points, _ = timeline([purchase, potion, leave, travel], [])
+                choice, = [x for x in points if x.get("review_kind") == "choice"]
+                self.assertEqual((choice["review_source"], choice["gold_after"], choice["pwin"]),
+                                 ("s:1", 50, .6))
+                self.assertEqual(choice["choice_results"], purchase["estimates"])
+                shop, = [x for x in points if x.get("review_kind") == "shop"]
+                self.assertEqual(shop["shop_purchases"], ["买药水"])
+                self.assertEqual(potion["kind"], "POTION")
+                for other in ("EVENT", "REST", None):
+                    potion["screen_kind"] = other
+                    points, _ = timeline([purchase, potion, leave, travel], [])
+                    self.assertFalse(any(x.get("review_kind") == "choice" for x in points))
 
     def test_shop_summary_uses_entry_balance_but_exit_action_win_rate(self):
         from review_nodes import timeline

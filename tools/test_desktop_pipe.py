@@ -1,5 +1,6 @@
 """Exercise the real Windows pipe and desktop worker without starting the game."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import os
 from pathlib import Path
 import sys
@@ -77,11 +78,16 @@ class DesktopWorkerTests(unittest.TestCase):
 
     def test_fields_and_shutdown_ack(self):
         slots = [{"pos": 0, "id": "ITEM"}]
+        counters = [dict(pos=3, id="ITEM2", counter=1, was="Normal", status="Active", digest="a" * 64)]
+        page = dict(eventId="EVENT", pageKey="intro", key="number", value=42, digest="a" * 64, bodySha="B" * 64)
         path = Path("test.save")
-        self.assertEqual(self.worker.request(path, [1], 3, 1, 2**64 - 1, slots), b"\x00\xff")
-        self.native.request.assert_called_once_with(path, [1], 3, 1, 2**64 - 1, slots)
+        self.assertEqual(self.worker.request(path, [1], 3, 1, 2**64 - 1, slots, counters, page), b"\x00\xff")
+        self.native.request.assert_called_once_with(path, [1], 3, 1, 2**64 - 1, slots, counters, page)
         self.assertEqual(self.worker.evidence, {"digest": "original"})
         self.assertFalse(list(self.job.iterdir()))
+        self.native.request.return_value = room_replay.DEATH
+        self.assertIs(self.worker.request(path, [1], 3, 0), room_replay.DEATH)
+        self.native.request.assert_called_with(path, [1], 3, 0, 0, [], [], None)
         self.native.evidence = None
         self.native.request.return_value = None
         self.assertIsNone(self.worker.request(path, [], 0))
@@ -95,6 +101,28 @@ class DesktopWorkerTests(unittest.TestCase):
         self.worker.request(Path("test.save"), [], 0)
         self.worker.pipe.close()
         self.worker.ready = False
+        self.task.result(timeout=3)
+        self.native.close.assert_called_once()
+
+    def test_journal_reload_uses_desktop_even_without_an_active_room(self):
+        source = os.urandom(100000)
+        self.native.reload_hash.return_value = "3A" * 32
+        room_replay.reload_hash.cache_clear()
+        self.addCleanup(room_replay.reload_hash.cache_clear)
+        for _ in range(2):
+            self.assertEqual(room_replay.reload_hash(Path("engine"), source), "3A" * 32)
+        self.launch.assert_called_once()
+        self.native.reload_hash.assert_called_once_with(base64.b64encode(source).decode("ascii"))
+        self.native.request.assert_not_called()
+        self.task.result(timeout=3)
+        self.native.close.assert_called_once()
+        self.assertFalse(self.job.exists())
+
+    def test_reload_failure_preserves_worker_error_and_closes_host(self):
+        self.native.reload_hash.side_effect = RuntimeError("校验进程已退出")
+        with self.assertRaisesRegex(RuntimeError, "校验进程已退出"):
+            self.worker.reload_hash("dGVzdA==")
+        self.assertTrue(self.worker.failed)
         self.task.result(timeout=3)
         self.native.close.assert_called_once()
 

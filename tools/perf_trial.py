@@ -24,12 +24,15 @@ def fingerprint(folder):
 def inputs(review, room_replay, path, mod, engine):
     """Fingerprint only the requested run's log records, plus every dependency used for replay."""
     run = review.read_json(path)
-    sessions = review.find_sessions(run, path, review.ADVISOR / "frames")
+    import run_journal
+    journal = run_journal.load(review.OUTPUT, run)
+    sessions = journal.sessions(review.ADVISOR / "frames")
     names = {s.name for s in sessions}
     files = [path, mod / "SpireAdvisor.json", mod.parent.parent / "release_info.json"]
-    files += [entry[0] for folder in sessions for entry in review.frame_files(folder)]
+    files += [entry[0] for folder in sessions for entry in journal.entries(folder)]
     files += list(room_replay.archive_for(run).glob("*.save"))
-    files += list((review.ADVISOR / "models").glob("*.pt"))
+    import advisor_models
+    files += list(advisor_models.discover(mod, review.ADVISOR / "models").values())
     files += list((mod / "server").rglob("*.py")) + list((mod / "vocab").glob("*.json"))
     files += [p for p in engine.rglob("*") if p.is_file() and p.suffix not in (".log", ".pyc")]
     checksum = hashlib.sha256()
@@ -37,7 +40,8 @@ def inputs(review, room_replay, path, mod, engine):
         checksum.update(f.parent.name.encode() + b"/" + f.name.encode() + b"\0")
         with f.open("rb") as data:
             checksum.update(hashlib.file_digest(data, "sha256").digest())
-    for log in [*sorted(review.ADVISOR.glob("decisions-*.jsonl")), review.OUTPUT / "reward-actions.jsonl"]:
+    for log in [*sorted(review.ADVISOR.glob("decisions-*.jsonl")), review.OUTPUT / "run-journal.jsonl",
+                review.OUTPUT / "combat-actions.jsonl"]:
         if not log.is_file():
             continue
         with log.open(encoding="utf-8-sig", errors="replace") as stream:

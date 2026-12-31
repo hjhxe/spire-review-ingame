@@ -81,6 +81,18 @@ class SingleTargetTests(unittest.TestCase):
         self.assertEqual(details[1]["target_comparison"],"uncertain")
         self.assertIsNone(details[1]["target_loss"])
 
+    def test_death_stays_with_the_target_that_died(self):
+        def plan(i):
+            return (0, 1, {0: "AI", 1: "actual"}, [0, 1], False) if i == 1 else None
+        status, scores, details = review.finish_scores(room_replay.staged_estimates(
+            "death", [1, 2], lambda i, seed: (room_replay.DEATH if i == 1 else .4, ()),
+            plan, lambda *args: (.6, ())))
+        self.assertEqual(status, "stable")
+        self.assertEqual(scores[1], [.6] * 4)
+        self.assertEqual(scores[1].death_samples, 0)
+        self.assertEqual([(t["action"], t["death_samples"]) for t in details[1]["targets"]],
+                         [(1, 0), (0, 4)])
+
     def test_revealed_menu_cannot_raise_parent(self):
         def simulate(i, seed):
             return (.7 if i == 1 else .75), ()
@@ -123,6 +135,8 @@ class SingleTargetTests(unittest.TestCase):
         self.assertIs(result["points"][0]["initial"]["choice_results"], initial)
         self.assertEqual(result["points"][0]["pwin"], .6)
         self.assertNotIn("initial",point)
+        with self.assertRaises(RuntimeError):
+            progressive.merge_deep(old, dict(point, model_hash="first"), dict(origin, model_hash="other"), deep)
         for changed, rows in ((dict(origin,model="x"),deep),(dict(origin,actual_win=.64),deep),
                               (origin,initial),(origin,[])):
             with self.assertRaises(RuntimeError):

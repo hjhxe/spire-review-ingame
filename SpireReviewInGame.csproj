@@ -2,6 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>SpireReviewInGame</AssemblyName>
+    <Version>0.15.2</Version>
     <Nullable>enable</Nullable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
@@ -11,10 +12,48 @@
 
   <ItemGroup>
     <Compile Include="source/ReviewMod.cs" />
+    <Compile Include="source/ReviewSession.cs" />
+    <Compile Include="source/ReviewDiagnostics.cs" />
+    <Compile Include="source/ReviewUpdates.cs" />
+    <Compile Include="source/UpdateView.cs" />
+    <Compile Include="source/RunRating.cs" />
+    <Compile Include="source/RunLuck.cs" />
+    <Compile Include="source/RatingView.cs" />
+    <Compile Include="source/RatingRadar.cs" />
+    <Compile Include="source/RatingAchievements.cs" />
+    <Compile Include="source/RunFilters.cs" />
+    <Compile Include="source/RunSidebar.cs" />
     <Compile Include="source/ReviewHelp.cs" />
+    <Compile Include="source/RunJournal.cs" />
+    <Compile Include="source/RoomActionRecorder.cs" />
     <Compile Include="source/ReplayCheckpointRecorder.cs" />
     <Compile Include="source/RewardActionRecorder.cs" />
+    <Compile Include="source/CombatActionRecorder.cs" />
+    <Compile Include="source/AdvisorModelPaths.cs" />
+    <Compile Include="source/DecisionRecorder.cs" />
+    <Compile Include="source/CombatReviewPanel.cs" />
+    <Compile Include="source/CombatScheduler.cs" />
+    <Compile Include="source/CombatCapacity.cs" />
+    <Compile Include="source/CombatWorker.cs" />
+    <Compile Include="source/CombatLab.cs" />
+    <Compile Include="source/BattleComparison.cs" />
+    <Compile Include="source/BattleModelStep.cs" />
+    <Compile Include="source/BattleInventoryView.cs" />
+    <Compile Include="source/CombatRelicBar.cs" />
+    <Compile Include="source/CombatRelicRecorder.cs" />
+    <EmbeddedResource Include="data/combat_relics.json" LogicalName="combat_relics.json" />
+    <Compile Include="source/BattleItemArt.cs" />
+    <Compile Include="source/BattleItemText.cs" />
+    <Compile Include="source/BattleOverview.cs" />
+    <Compile Include="source/TimelineSidebar.cs" />
     <Compile Include="source/RelicEvidence.cs" />
+    <Compile Include="source/PracticeSaveStore.cs" />
+    <Compile Include="source/PracticeSandbox.cs" />
+    <Compile Include="source/PracticeAdvisorController.cs" />
+    <Compile Include="source/PracticeCardSelector.cs" />
+    <Compile Include="source/PracticeBranch.cs" />
+    <Compile Include="source/PracticeTriggerBar.cs" />
+    <Compile Include="source/PracticeReturn.cs" />
     <Reference Include="SpireAdvisor" HintPath="$(GameDir)/mods/SpireAdvisor/SpireAdvisor.dll" Private="false" />
     <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" Private="false" />
     <Reference Include="GodotSharp" HintPath="$(GameData)/GodotSharp.dll" Private="false" />

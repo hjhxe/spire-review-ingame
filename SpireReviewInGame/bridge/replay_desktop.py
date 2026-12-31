@@ -141,14 +141,21 @@ class DesktopReplay:
             raise RuntimeError(info.get("error") or "桌面重放程序未就绪")
         self.ready = True
 
-    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=()):
+    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None):
+        return self._exchange([str(file), actions, flags, fork, seed, disabled_melted, counter_states, page_number])
+
+    def reload_hash(self, encoded):
+        return self._exchange({"reloadSource": encoded})
+
+    def _exchange(self, command):
+        from room_replay import decode_response
+
         if self.failed:
             raise RuntimeError(self.error)
         self.evidence = None
         try:
             if self.job is None:
                 self._start()
-            command = [str(file), actions, flags, fork, seed, disabled_melted]
             if self.pipe:
                 self.pipe.send(command, REQUEST_TIMEOUT)
                 result = self.pipe.receive(REQUEST_TIMEOUT)
@@ -159,8 +166,12 @@ class DesktopReplay:
                 raise RuntimeError("桌面重放程序未返回结果")
             if result.get("error"):
                 raise RuntimeError(result["error"])
+            if isinstance(command, dict):
+                if not result.get("reloadHash"):
+                    raise RuntimeError("桌面重放程序未返回存档校验结果")
+                return result["reloadHash"]
             self.evidence = result.get("evidence")
-            return base64.b64decode(result["frame"], validate=True) if result.get("frame") else None
+            return decode_response(result)
         except (EOFError, OSError, ValueError, RuntimeError) as exc:
             self._fail(str(exc))
         except Exception as exc:
@@ -200,7 +211,7 @@ class DesktopReplay:
 
 
 def worker(job, directory, transport):
-    from room_replay import ReplayProcess
+    from room_replay import DEATH, ReplayProcess
 
     replay = ReplayProcess(Path(directory))
     workspace = Path(job)
@@ -238,13 +249,20 @@ def worker(job, directory, transport):
             command = pipe.receive(None) if pipe else receive(inbox, 90, stop)
             if command is None:
                 break
-            path, actions, flags, fork, seed, disabled_melted = command
             try:
-                data = replay.request(Path(path), actions, flags, fork, seed, disabled_melted)
+                if isinstance(command, dict):
+                    encoded = command.get("reloadSource")
+                    if not isinstance(encoded, str) or not encoded:
+                        raise RuntimeError("读档校验请求缺少存档内容")
+                    respond({"reloadHash": replay.reload_hash(encoded)})
+                    continue
+                path, actions, flags, fork, seed, disabled_melted, counter_states, page_number = command
+                data = replay.request(Path(path), actions, flags, fork, seed, disabled_melted, counter_states, page_number)
             except RuntimeError as exc:
                 respond({"error": str(exc)})
                 return
-            respond({"frame": base64.b64encode(data).decode("ascii") if data else None, "evidence": replay.evidence})
+            respond({"frame": base64.b64encode(data).decode("ascii") if isinstance(data, bytes) else None,
+                     "evidence": replay.evidence, "death": data is DEATH})
     except (OSError, EOFError):
         return
     finally:
