@@ -15,7 +15,9 @@ PANEL = PANEL.replace("using MegaCrit.Sts2.Core.Models;", "")
 QUEUE = (SOURCE / "BattleOverview.cs").read_text(encoding="utf8")
 SETTINGS = (QUEUE[QUEUE.index("    private static string ParallelBattlePath"):QUEUE.index("    private bool _paused")]
             + QUEUE[QUEUE.index("    private void SetBattleParallel("):QUEUE.index("    // Older reports")])
-QUEUE = QUEUE[QUEUE.index("    private void TickReplayQueue"):QUEUE.index("    private enum SortBy")]
+QUEUE = QUEUE[QUEUE.index("    private bool TickBattleJobs"):QUEUE.index("    private enum SortBy")]
+SESSION = (SOURCE / "ReviewSession.cs").read_text(encoding="utf8")
+QUEUE += SESSION[SESSION.index("    private void StopBattleWork"):SESSION.index("    private void TickReplayQueue")]
 
 WORKER = r'''
 import sys, os, json, time
@@ -88,6 +90,12 @@ internal class View
     private string? _reviewedRun="a", _queueRun, _run="a";
     private readonly string AiTakeover="replay";
     private readonly Report _report=new();
+    private Report _analysisPreview => _report;
+    private readonly Dictionary<string,Dictionary<int,int>> _inventories = new();
+    private readonly Dictionary<string,string> _inventoryErrors = new();
+    // This fixture explicitly selects the analysis owner, independent of the UI.
+    private void TickReplayQueue(bool pauseOnReturn = false) =>
+        TickBattleJobs(_reviewedRun!, _report, _report.Legacy, pauseOnReturn);
     private int _floor=4;
     private bool _dirty,_queueDirty,_paused,_cacheScanned,InLab=true;
     private readonly List<int> _diffRequested=new();
@@ -99,7 +107,7 @@ internal class View
     private Task<Dictionary<int,int>>? _scan;
     private string _scanError="";
     private ulong _statusAt;
-    private object? _reportTask=new(),_pendingAnalysis=null,_readTask=null,_listTask=null;
+    private object? _reportTask=new(),_pendingAnalysis=null;
     private readonly CombatScheduler _combatPanel;
     private readonly List<(int,int)> received=new();
     public View(CombatScheduler panel)
@@ -188,7 +196,9 @@ internal class View
 
         panel.Request("a",70,1,true);
         await Until(()=>panel.Progress=="waiting");
+        Check(panel.Running("a") && !panel.Running("b"),"rating activity belongs to the running battle's run");
         panel.DropOtherRun("b");
+        Check(panel.Busy && !panel.Running("a") && !panel.Running("b"),"stopping a battle does not mark either run active");
         await Until(()=>!panel.Busy);
         panel.Request("b",7,1);
         await Until(()=>!panel.Busy);

@@ -17,8 +17,17 @@ filters = (ROOT / "source/RunFilters.cs").read_text(encoding="utf-8")
 models += filters.split("namespace SpireReviewInGame;", 1)[1]
 for part in ("RunRating.cs", "RunLuck.cs"):
     models += (ROOT / "source" / part).read_text(encoding="utf-8").split("namespace SpireReviewInGame;", 1)[1]
-view = source[source.index("    private RunChoice? SelectedRun"):source.index("    private void Switch(Tab tab,")]
+view = source[source.index("    private void Refresh()"):source.index("    private void Switch(Tab tab,")]
 view = view.replace("ReviewWorker.ReadSaved", "FakeWorker.ReadSaved")
+session = (ROOT / "source/ReviewSession.cs").read_text(encoding="utf-8")
+view += session[session.index("    private readonly Dictionary"):session.rindex("}")]
+queue = (ROOT / "source/BattleOverview.cs").read_text(encoding="utf-8")
+view += queue[queue.index("    private static Position[] Battles"):queue.index("    private void MountQueue")]
+view += queue[queue.index("    private bool TickBattleJobs"):queue.index("    private enum SortBy")]
+lab = (ROOT / "source/CombatLab.cs").read_text(encoding="utf-8")
+view += lab[lab.index("    private void ReceiveCombat"):lab.index("    private void SwitchLab")]
+rating = (ROOT / "source/RatingView.cs").read_text(encoding="utf-8")
+view += rating[rating.index("    private enum RatingState"):rating.rindex("}")]
 details = source[source.index("    private static string Delta("):source.index("    private static string? GapBetween(")]
 details += source[source.index("    private static string Percent("):source.index("    private static Font CreateFont(")]
 
@@ -39,6 +48,8 @@ using System.Threading.Tasks;
 class Widget {
     public string Text = "", TooltipText = "";
     public bool Visible, Disabled;
+    public void Hide() => Visible=false;
+    public void AddThemeColorOverride(string key, string color) { }
     public void Clear() { }
     public void AddItem(string value) { }
     public void Select(int value) { }
@@ -46,7 +57,21 @@ class Widget {
 class GD { public static void PushWarning(string text) { } }
 class Recorder { public string Status = ""; }
 static class RunJournal { public static string? Error { get; set; } }
+class CombatWorker : IDisposable {
+    public static int Reads;
+    public CombatWorker(string python,string bridge,string path) { }
+    public Task<JsonElement> Send(int floor,int start,int[] floors,Action<string> progress,CancellationToken cancel) {
+        if(floor!=0 || start!=-1 || floors.Length==0)throw new Exception("passive simulation");
+        Interlocked.Increment(ref Reads);
+        return Task.FromResult(JsonSerializer.SerializeToElement(new {hits=new[]{new {floor=floors[0],mode="takeover"}}}));
+    }
+    public void Dispose() { }
+}
 class FakeWorker {
+    public string PythonPath="", BridgePath="";
+    public List<int> Limits = new();
+    public TaskCompletionSource<RunIndex> ListJob = new();
+    public Task<RunIndex> GetRuns(int limit) { Limits.Add(limit); ListJob = new(); return ListJob.Task; }
     public Report? Preview;
     public int Starts, Stops;
     public TaskCompletionSource<Report> Job = new();
@@ -57,6 +82,61 @@ class FakeWorker {
     public Task<Report> Analyze(string path, bool refresh) { Starts++; Job = new(); return Job.Task; }
 }
 class ViewTests {
+    static class Colors { public const string White = "white"; }
+    const string PlayerGold = "gold";
+    readonly Widget _analysisStatus = new(), _scoreStatus = new();
+    static class Time { public static ulong GetTicksMsec() => (ulong)Environment.TickCount64; }
+    static string ReviewHome => System.Environment.GetCommandLineArgs()[1];
+    object? _practiceOrigin;
+    readonly Widget _overlay=new(){Visible=true}, _pause=new(), _autoInfo=new();
+    const string AiTakeover="AI 托管";
+    int _floor;
+    int[] _jobs=Array.Empty<int>();
+    bool _cacheScanned;
+    string _scanError="";
+    ulong _statusAt;
+    CancellationTokenSource? _scanCancel;
+    readonly List<int> _diffRequested=new();
+    readonly Dictionary<(string path,int floor,int start),JsonElement> _resultsAB=new();
+    readonly Dictionary<(string path,int floor,int start),string> _errorsAB=new();
+    record RecordedFight;
+    Dictionary<int,RecordedFight>? _recorded;
+    static Dictionary<int,RecordedFight> RecordedFloors(string path,CancellationToken t)=>new(){{2,new()},{4,new()}};
+    class CombatQueue {
+        public string? ActiveRun;
+        public int Start, Scans, Jobs;
+        public bool Draining;
+        public bool WaitingForMemory,ReadingCaches,ManualBusy;
+        public bool AutomaticReplay=>ActiveRun!=null && Start==1;
+        public bool AutomaticDiff=>ActiveRun!=null && Start==0;
+        public bool Automatic=>Busy;
+        public string LimitReason="",LimitDetail="",Progress="";
+        public string? ParallelProgress=>null;
+        public bool Busy=>ActiveRun!=null || Draining;
+        public bool CanSchedule=>!Busy;
+        public void DropOtherRun(string? path){if(ActiveRun!=path) ActiveRun=null;}
+        public void StopAutomatic()=>ActiveRun=null;
+        public bool Unassigned(int floor)=>true;
+        public void ReadCaches(string path,int[] floors){Scans++;}
+        public void CheckRecovery(bool ready) {}
+        public bool TrySchedule(string path,int floor,int start){ActiveRun=path;Start=start;Jobs++;return true;}
+        public bool Running(string path,int floor,int start)=>ActiveRun==path && Start==start;
+        public void Request(string path,int floor,int start,bool automatic,bool legacy)=>TrySchedule(path,floor,start);
+        public bool Running(string path) => ActiveRun == path;
+    }
+    readonly CombatQueue _combatPanel = new();
+    RunRating? _decisions, _aiDecisions, _combat, _luck;
+    RatingState _ratingState;
+    class RatingAxis {
+        public void Show(double? player, double? ai, string playerHint, string aiHint) {}
+    }
+    readonly RatingAxis _decisionAxis = new(), _combatAxis = new(), _luckAxis = new();
+    RunAchievements shown;
+    void ShowAchievements(string path, RunAchievements earned) => shown = earned;
+    void LayoutRating() {}
+    string? _queueRun;
+    Task<Dictionary<int,RecordedFight>>? _scan;
+    bool _paused;
     FakeWorker _worker = new();
     Task<RunIndex>? _listTask;
     Task<Report>? _reportTask;
@@ -72,6 +152,7 @@ class ViewTests {
     RunProfile _profile = new(1, Path.Combine("steam", "123", "modded"));
     List<RunChoice> _visibleRuns = new();
     void LoadRunChoices() { }
+    void ChangeFilters() => ApplyRunFilters();
     void ShowFilteredRuns() { _pageStart=0; UpdateActions(); }
     Dictionary<string, Report> _saved = new();
     Widget _headline = new(), _mainStatus = new(), _notes = new(), _emptyRuns = new(), _runCount = new(),
@@ -105,7 +186,208 @@ class ViewTests {
         view.StartAnalysis(view._index.Runs[0], false);
         return view;
     }
+    static void TestRatingStatus() {
+        var v = Setup();
+        const string active = "本局正在分析", idle = "本局尚未分析完成";
+        void Expect(string? heading, string name) {
+            v.ShowRatingStatus("A");
+            Check(v._analysisStatus.Visible == (heading != null) && v._scoreStatus.Visible == (heading != null)
+                  && (heading == null || v._analysisStatus.Text == heading), name);
+        }
+        Expect(active, "active before first report");
+        v._worker.Preview = new Report(); v.CompletePending();
+        Expect(active, "live preview is provisional");
+        v._worker.Job.SetCanceled(); v.CompletePending();
+        Expect(idle, "stopped preview is unfinished");
+        v.StartAnalysis(v._index.Runs[1], false);
+        Expect(idle, "another analysis does not mark this preview active");
+        v._saved["A"] = v._report!;
+        Expect(null, "completed in-memory report without a saved timestamp");
+        v._combat = RunRating.Combat(new[] { new Position { Floor=1 } }, _ => default);
+        v._queueRun = "A"; v._combatPanel.ActiveRun = "A"; v._paused = true;
+        Expect(idle, "paused pending battle");
+        v._paused = false;
+        Expect(active, "automatic replay running");
+        v._combatPanel.ActiveRun = "B";
+        Expect(idle, "worker still on another run after switching");
+        v._queueRun = "B";
+        Expect(idle, "another battle queue does not change this rating");
+        v._combat = null; v._luck = null;
+        Expect(null, "hide both lines after scoring");
+    }
+    static void TestPreviewAchievements() {
+        static Report WinningDecision() => new() {
+            Points = new() { new Position {
+                ReviewKind="route", Pwin=.7, ReviewBefore=.72,
+                ChoiceResults = new() { new() { Played=true, Win=.7 }, new() { Ai=true, Win=.55 } }
+            } }
+        };
+        foreach (bool cancel in new[] { false, true }) {
+            var v = Setup();
+            var partial = WinningDecision();
+            partial.Points.Add(new Position { ReviewKind="route", ReviewBefore=.5 });
+            v._worker.Preview = partial; v.CompletePending(); v.RenderRating();
+            Check(v.shown == RunAchievements.None && v._decisions is { Count:1, Total:2 },
+                  "a provisional lead is visible without an achievement");
+            if (cancel) v._worker.Job.SetCanceled();
+            else v._worker.Job.SetException(new Exception("analysis failed"));
+            v.CompletePending(); v.RenderRating();
+            Check(v._report == partial && v._ratingState == RatingState.Unfinished && v.shown == RunAchievements.None,
+                  $"interrupted preview cannot earn a decision achievement, canceled={cancel}");
+            v._saved["A"] = WinningDecision();
+            v.RenderRating();
+            Check(v.shown == RunAchievements.None, "another completed report for this path cannot certify a preview");
+        }
+        var completed = Setup();
+        completed._worker.Job.SetResult(WinningDecision()); completed.CompletePending(); completed.RenderRating();
+        Check(completed._ratingState == RatingState.Final && completed.shown == RunAchievements.Decisions,
+              "a completed report without a saved timestamp can earn achievements");
+        var saved = WinningDecision();
+        saved.SavedAt = "2026-12-27";
+        saved.Points.Add(new Position { ReviewKind="fight", Floor=2 });
+        completed.Display(saved); completed.RenderRating();
+        Check(completed._combat is { Pending:1 } && completed.shown == RunAchievements.Decisions,
+              "pending battles do not hide an independent decision achievement on a saved report");
+        completed._saved["A"] = saved;
+        completed.StartAnalysis(completed._index.Runs[0], true); completed.RenderRating();
+        Check(completed._ratingState == RatingState.Analyzing && completed.shown == RunAchievements.Decisions,
+              "reanalysis keeps achievements from the displayed saved report");
+    }
+    static void TestRunOwnership() {
+        static Report ReportWithBattle(int floor) => new() {
+            SavedAt="2026-12-27", Points=new(){new Position{Floor=floor,ReviewKind="fight"}}
+        };
+        var v=Setup();
+        var a=ReportWithBattle(2); var b=ReportWithBattle(4);
+        var hit=JsonSerializer.SerializeToElement(new {ok=true});
+        void Step() {
+            v.TickReplayQueue();
+            v._scan?.Wait();
+            v._queueDirty=true;
+            v.TickReplayQueue();
+        }
+        void FinishBattle(string path, int floor, int start) {
+            v._combatPanel.ActiveRun=null;
+            v.ReceiveCombat(path,floor,start,hit,"");
+            Step();
+        }
+        // Report acquisition and combat discovery overlap. A blank floor
+        // preview alone cannot dispatch a simulation.
+        v._analysisRun!.ReplayAvailable=true;
+        Step();
+        Check(v._combatPanel.Scans==1 && v._combatPanel.Jobs==0 && v._reportTask!=null,
+              "analyze A starts battle discovery alongside the whole report");
+        v._worker.Preview=a;v.CompletePending();Step();
+        Check(v._combatPanel.ActiveRun=="A" && v._combatPanel.Start==1,"A starts takeover on first usable preview");
+        v._saved["B"]=b;
+        v._selectedRun=1;v.Browse();
+        v._browseRead!.Wait();Step();
+        Check(v._analysisRun?.Path=="A" && v._queueRun=="A" && v._combatPanel.ActiveRun=="A" &&
+              v._report==b && v._resultsAB.ContainsKey(("B",4,1)) && CombatWorker.Reads==1,
+              "first visit to saved B reads only disk hits while both A jobs stay active");
+        Check(v._analyze.Text=="改为分析这局" && !v._analyze.Disabled && v._reanalyze.Disabled,
+              "saved B offers exactly one visible switch action");
+        v._worker.Job.SetResult(a);v.CompletePending();Step();
+        Check(v._reportTask==null && v._analysisRun?.Path=="A" && v._analyze.Text=="改为分析这局" &&
+              v._report==b && v._combatPanel.ActiveRun=="A","switch action persists after A report finishes");
+        FinishBattle("A",2,1);
+        Check(v._combatPanel.ActiveRun=="A" && v._combatPanel.Start==0 && v._report==b &&
+              v._resultsAB.ContainsKey(("A",2,1)) && v._analyze.Text=="改为分析这局",
+              "offscreen A result is kept and its remaining comparisons keep ownership");
+        FinishBattle("A",2,0);
+        Check(v.CanStart && v._combatPanel.Jobs==2 && v._report==b && v._analyze.Text=="分析这局",
+              "completing both A jobs never promotes the viewed B automatically");
+        v.Analyze();Step();
+        Check(v._combatPanel.ActiveRun=="B" && v._combatPanel.Start==0 && v._worker.Starts==1,
+              "continuing B only schedules its missing comparison");
+        int repaints=v.switches;
+        v._selectedRun=0;v.Browse();
+        Check(v._report==a && v.switches==repaints+1 && v._analysisRun?.Path=="B" &&
+              v._resultsAB.ContainsKey(("A",2,1)) && v._resultsAB.ContainsKey(("A",2,0)) &&
+              v._browseRead==null && v.RecordedFor("A")!=null,
+              "A-B-A binds both A results immediately without an empty paint or second read");
+        Step();
+        Check(v._combatPanel.ActiveRun=="B" && v._queueRun=="B" && v._analyze.Text=="改为分析这局",
+              "viewing complete A does not steal B's battle-only queue");
+        FinishBattle("B",4,0);
+        int scans=v._combatPanel.Scans;
+        for(int n=0;n<4;n++){v._selectedRun=1;v.Browse();Step();v._selectedRun=0;v.Browse();Step();}
+        Check(v.CanStart && v._combatPanel.Scans==scans && v._combatPanel.Jobs==3 && CombatWorker.Reads==1,
+              "repeated warm switches start no scans and no workers");
+        v.Analyze(true);
+        Check(v._worker.Starts==2 && v._analysisRun?.Path=="A" && !v._resultsAB.ContainsKey(("A",2,1)) &&
+              v._resultsAB.ContainsKey(("B",4,0)), "explicit reanalysis invalidates only A");
+        v._overlay.Hide();v.TickReplayQueue();
+        Check(v._resultsAB.Count==0 && v._inventories.Count==0,"closing the overlay releases session battle data");
+
+        v=Setup();v._worker.Job.SetResult(a);v.CompletePending();Step();
+        FakeWorker.Read=new();v._selectedRun=1;v.Browse();FakeWorker.Read.SetResult(null);v.CompletePending();Step();
+        Check(v._worker.Starts==1 && v._analyze.Text=="改为分析这局" &&
+              v._combatPanel.ActiveRun=="A","browsing unsaved B cannot preempt a battle-only task");
+        v._combatPanel.Draining=true;v.Analyze();Step();
+        Check(v._pendingAnalysis?.Path=="B" && v._worker.Starts==1 && v._worker.Stops==0 &&
+              v._combatPanel.ActiveRun==null,"switch waits for battle-only cancellation");
+        v.ReceiveCombat("A",2,1,hit,"");
+        Check(!v._resultsAB.ContainsKey(("A",2,1)),"late reply after cancellation cannot leak");
+        v._combatPanel.Draining=false;v.CompletePending();
+        Check(v._analysisRun?.Path=="B" && v._worker.Starts==2 && v._pendingAnalysis==null,
+              "start B after battle cleanup");
+        v=Setup();v._worker.Preview=a;v.CompletePending();Step();
+        v._saved["B"]=b;v._selectedRun=1;v.Browse();v._browseRead!.Wait();Step();
+        v._combatPanel.Draining=true;v.Analyze();v._worker.Job.SetCanceled();v.CompletePending();
+        Check(v._worker.Stops==1 && v._analysisRun?.Path=="A" && v._pendingAnalysis?.Path=="B",
+              "report cancellation alone does not transfer ownership");
+        v._combatPanel.Draining=false;v.CompletePending();Step();
+        Check(v._analysisRun?.Path=="B" && v._combatPanel.ActiveRun=="B" && v._worker.Starts==1,
+              "confirmed switch to saved B preserves its report and starts missing work");
+    }
+    static void TestRange() {
+        var rows = Enumerable.Range(1, 61).Select(i => new RunChoice {
+            Path = i.ToString(), Character = i%2==0 ? "SILENT" : "IRONCLAD",
+            Outcome = i%3==0 ? "lost" : i%3==1 ? "won" : "abandoned"
+        }).ToList();
+        RunIndex Index(int n) => new() { Runs = rows.Take(n==0 ? rows.Count : n).ToList(), LoadedLimit = n };
+        var v = new ViewTests();
+        v.Refresh();
+        Check(v._worker.Limits.SequenceEqual(new[]{50}), "first open requests 50");
+        v.ChangeRunLimit(0);
+        v._worker.ListJob.SetResult(Index(50)); v.CompletePending();
+        Check(v._worker.Limits.SequenceEqual(new[]{50,0}), "widen during initial load automatically follows up");
+        v._saved["1"] = new Report{Title="cached"};
+        v._selectedRun = 0; v.Browse();
+        Check(v._report?.Title=="cached", "previous list remains clickable during expansion");
+        v._worker.ListJob.SetResult(Index(0)); v.CompletePending();
+        Check(v._visibleRuns[50].Path=="51" && v._reviewedRun=="1", "51st run appears without closing or losing selection");
+        v.StartAnalysis(rows[50], false);
+        v._filters.Outcome="won"; v.ChangeRunLimit(20);
+        Check(v._visibleRuns.SequenceEqual(rows.Take(20).Where(r=>r.Outcome=="won")) &&
+            v._worker.Limits.Count==2, "limit before filters and reuse wider index");
+        v._filters.Characters.Add("SILENT"); v.ChangeRunLimit(50);
+        Check(v._visibleRuns.SequenceEqual(rows.Take(50).Where(r=>r.Outcome=="won" && r.Character=="SILENT")),
+            "role and outcome cannot pull in an older run");
+        v._filters.ClearSelection(); v.ApplyRunFilters();
+        Check(v._filters.RunLimit==50 && v._visibleRuns.SequenceEqual(rows.Take(50)), "clear filters retains range");
+        v.Refresh(); v.ChangeRunLimit(20);
+        v._worker.ListJob.SetResult(Index(50)); v.CompletePending();
+        Check(v._visibleRuns.Count==20 && v._analysisRun?.Path=="51" && v._worker.Stops==0 &&
+            v._worker.Starts==1, "late wider response cannot widen selection or cancel an analysis");
+        v._index=Index(0); v.Refresh(); v.ChangeRunLimit(0);
+        v._worker.ListJob.SetResult(Index(20)); v.CompletePending();
+        Check(v._visibleRuns.Count==61 && v._listTask==null, "late narrow response cannot hide cached older runs");
+        v.ChangeRunLimit(20);
+        var f=Path.Combine(Environment.GetCommandLineArgs()[1],"range.json");
+        v._filters.Save(f);
+        Check(RunFilters.Load(f).RunLimit==20,"range persists");
+        File.WriteAllText(f, """{"Outcome":"won"}""");
+        Check(RunFilters.Load(f) is {RunLimit:50,Outcome:"won"},"existing filters migrate to 50");
+        File.WriteAllText(f, """{"Outcome":"won","RunLimit":-1}""");
+        Check(RunFilters.Load(f) is {RunLimit:50,Outcome:"won"},"invalid range safely defaults");
+    }
     public static void Run() {
+        TestRange();
+        TestRunOwnership();
+        TestRatingStatus();
+        TestPreviewAchievements();
         var v = Setup();
         Check(v.RecommendationProgress()=="正在计算推荐…", "first analysis computes recommendations");
         v._deepAnalysis=true;
@@ -130,6 +412,57 @@ class ViewTests {
         var done = new Report { Title = "A finished" };
         v._worker.Job.SetResult(done); v.CompletePending();
         Check(v._report == b && v._saved["A"] == done, "A final result saved without replacing B");
+
+        var floors = new Report { FloorPreview=true, Points = new() {
+            new Position { Id="floor/7", ReviewKind="floor", Floor=7, Pwin=.91 }
+        } };
+        v = Setup();
+        v._worker.Preview=floors; v.CompletePending();
+        Check(v.FloorOverview==floors && v._report==null && !v._queueDirty && v._saved.Count==0 &&
+            v._mainStatus.Text.Contains("楼层概览") && !v._mainStatus.Text.Contains("决策记录"),
+            "early floors are interactive without a score, battle queue or saved report");
+        v._saved["B"]=b; v._selectedRun=1; v.Browse();
+        Check(v.FloorOverview==null && v._report==b,"hide active overview while viewing a saved run");
+        v._selectedRun=0; v.Browse();
+        Check(v.FloorOverview==floors && v._report==null,"return to live floor preview");
+        v._positionId="floor/7";
+        v._worker.Preview=partial; v.CompletePending();
+        Check(v.FloorOverview==null && v._report==partial && v._queueDirty && v._positionId=="floor/7",
+            "keep selection for handoff to verified actions");
+        var mapped = new Report { Points = new() {
+            new Position { Floor=2, Id="fight", ReviewLabel="战斗" },
+            new Position { Floor=7, Id="anchor" },
+            new Position { Floor=7, Id="shop", ReviewLabel="商店" },
+            new Position { Floor=7, Id="route", ReviewLabel="路线" },
+            new Position { Floor=8, Id="map" }
+        } };
+        Check(mapped.ResolveFloor("floor/7")=="shop" && mapped.ResolveFloor("floor/8")=="map" &&
+              mapped.ResolveFloor("floor/9")=="shop" && mapped.ResolveFloor("fight")=="fight" &&
+              mapped.ResolveFloor(null)==null, "map overview selection and scroll to a visible operation or chart anchor");
+        foreach (bool cancel in new[]{false,true}) {
+            v=Setup(); v._worker.Preview=floors; v.CompletePending();
+            v._positionId="floor/7";
+            if(cancel)v._worker.Job.SetCanceled();else v._worker.Job.SetException(new Exception("no recording"));
+            v.CompletePending();
+            Check(v._report==null && v._positionId==null && v.FloorOverview==null && v._saved.Count==0 &&
+                !v._mainStatus.Text.Contains("楼层概览"),"retire temporary floors on stop or failure "+cancel);
+        }
+
+        foreach (var tab in new[] { Tab.Battles, Tab.Rating, Tab.Curve }) {
+            v = Setup();
+            v._worker.Preview = floors; v.CompletePending();
+            v._saved["B"] = b; v._selectedRun = 1; v.Browse();
+            v.Switch(tab, "B-selection");
+            int before = v.switches;
+            v._selectedRun = 0; v.Browse();
+            Check(v._tab == tab && v._run == "A" && v._positionId == null &&
+                  v.switches == before + 1 && v.FloorOverview == floors && v._report == null,
+                  $"{tab} drops the previous run immediately on return to a floor preview");
+            v._positionId = "floor/7";
+            v._worker.Preview = floors; v.CompletePending();
+            Check(v._positionId == "floor/7" && v.switches == before + (tab == Tab.Curve ? 2 : 1),
+                  $"{tab} preserves the selected floor and only refreshes the curve for new estimates");
+        }
 
         v = Setup();
         v.Switch(Tab.Battles);
@@ -273,6 +606,10 @@ class Program {
         try { worker.Analyze("B", false); } catch (InvalidOperationException) { refused = true; }
         ViewTests.Check(refused, "real worker refuses overlapping analyses");
         for (int n = 0; n < 100 && worker.TakePreview() is null; n++) await Task.Delay(50);
+        worker.Progress = "analysis";
+        var listing = await worker.GetRuns(20).WaitAsync(TimeSpan.FromSeconds(10));
+        ViewTests.Check(listing.LoadedLimit==20 && listing.Runs.Single().Path=="20" &&
+            worker.Progress=="analysis", "list passes scope without overwriting analysis progress");
         worker.CancelAnalysis();
         try { await job.WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception("expected cancellation"); }
         catch (OperationCanceledException) { }
@@ -504,9 +841,17 @@ class DetailTests {
         r=new Report {Decisions=[eventMap,relic,evt,Travel(2,.5,.55),shop,reward,offer,reward,offer,Travel(4,.5,.1),ancient]};
         var combined=RunRating.Luck(r, _=>throw new Exception("noncombat luck must not request replays"));
         ViewTests.Check(combined.Count==3 && combined.Total==3 &&
-            Near(combined.Score,50+4*(.55-.30+1)/Math.Sqrt(4+.75*.75+2)) &&
+            Near(combined.Score,50+4*(.55+3+1.9)/Math.Sqrt(4+.75*.75+2)) &&
             Near(combined.LuckParts.Sum(x=>x.Points),combined.Score!.Value-50),
             "event, shop and first card offer use weighted baselines and ignore relic observations, ancient and reopen");
+        r.Decisions=[reward,offer];
+        reward.ActionAfterPwin=offer.Pwin=.525;
+        ViewTests.Check(Near(Luck().Score,50), "first card reveal is neutral at +2.5 points from 50 percent");
+        reward.ActionAfterPwin=offer.Pwin=.544;
+        r.Decisions=[Travel(2,.5,.52),Step("SHOP",3,.52)];
+        ViewTests.Check(Near(Luck().Score,50), "shop entry is neutral at +2 points from 50 percent");
+        r.Decisions=[Travel(2,.25,.265),Step("SHOP",3,.265)];
+        ViewTests.Check(Near(Luck().Score,50), "shop entry baseline scales with the prior win probability");
         offer.CardOptions.Reverse();
         var changed=Step("CARDREWARD",4,.544);
         changed.CardOptions=[new Choice{Label="a"},new Choice{Label="b"}];
@@ -757,6 +1102,24 @@ class DetailTests {
 
     static void CheckComparisonRefresh() {
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var preview = JsonSerializer.Deserialize<Position>("""
+            {"id":"6/rest","review_kind":"choice","review_category":"rest","review_source":"fire",
+             "review_label":"睡觉","review_before":0.92,"pwin":0.9261,"preview_choices":[
+               {"action":3,"label":"锻造","win":null},{"action":2,"label":"休息","played":true,"ai":true,"win":null}]}
+            """, options)!;
+        var early = ComparisonRows(preview).ToList();
+        ViewTests.Check(preview.HasMenuPreview && early.Count==2 && early[0] is { Label:"休息", Played:true, Ai:true }
+            && early[1].Label=="锻造" && early.All(r=>r.Win==null && r.Delta=="—" && !r.Peak),
+            "preview labels mark actual and AI without predicted values or best option");
+        var report = new Report { Points = new(){preview} };
+        ViewTests.Check(preview.ChoiceResults.Count==0 && preview.ChoiceLoss==null &&
+            !Position.OrderChoices(report.Points, ReviewOrder.Loss).Any() &&
+            RunRating.Decisions(report).Count==0 && RunRating.Luck(report,_=>default).Total==0,
+            "display-only choices cannot affect losses, ranking, decisions or luck");
+        preview.ChoiceResults.AddRange(new[]{ new Choice{Label="休息",Played=true,Win=.9261},
+            new Choice{Label="锻造",Win=.9132} });
+        ViewTests.Check(!preview.HasMenuPreview && ComparisonRows(preview).First() is { Win:.9261, Peak:true },
+            "computed values replace the menu as soon as this node completes");
         var pos = JsonSerializer.Deserialize<Position>("""
             {"id":"12/rest","review_kind":"choice","choice_results":[
              {"action":2,"label":"休息","played":true,"win":0.9517},
@@ -1034,9 +1397,14 @@ import argparse, json, os, time
 from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument('command')
-for name in ('output', 'run', 'preview', 'priority', 'cancel'): p.add_argument('--' + name)
-for name in ('progressive', 'desktop-replay', 'refresh'): p.add_argument('--' + name, action='store_true')
+for name in ('output', 'run', 'preview', 'priority', 'cancel', 'run-limit'): p.add_argument('--' + name)
+for name in ('progressive', 'floor-preview', 'desktop-replay', 'refresh'): p.add_argument('--' + name, action='store_true')
 a = p.parse_args()
+if a.command == 'list':
+    print("list")
+    Path(a.output).write_text(json.dumps({"runs":[{"path":a.run_limit}]}))
+    raise SystemExit
+assert a.floor_preview
 assert os.environ["SPIRE_REVIEW_WORKERS"] == ("2" if a.run == "A" else "1")
 assert os.environ["SPIRE_REVIEW_PRIORITY"] == "normal"
 if a.run == 'A':

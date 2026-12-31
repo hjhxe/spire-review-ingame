@@ -33,16 +33,30 @@ internal readonly record struct RunProfile(int Number, string? Parent)
 internal sealed class RunFilters
 {
     public const int All = -1, Current = 0;
+    public const int DefaultLimit = 50;
+    public static readonly int[] Limits = [20, DefaultLimit, 0];
+    public int RunLimit { get; set; } = DefaultLimit;
     public static readonly string[] Outcomes = { "", "won", "lost", "abandoned" };
     public int Profile { get; set; } = All;
     public HashSet<string> Characters { get; set; } = new();
     public string Outcome { get; set; } = "";
 
+    public void ClearSelection()
+    {
+        Profile = All;
+        Characters.Clear();
+        Outcome = "";
+    }
+
+    public int RangeSize(int count) => RunLimit == 0 ? count : Math.Min(count, RunLimit);
+
     public List<RunChoice> Match(List<RunChoice> runs, RunProfile active)
     {
         var history = active.History(Profile == Current ? active.Number : Profile);
         if (Profile != All && history is null) return new();
-        return runs.Where(run =>
+        // The bridge returns newest first. A cached, wider index may still be
+        // in memory after narrowing the range or while a refresh finishes.
+        return runs.Take(RangeSize(runs.Count)).Where(run =>
             (Profile == All || string.Equals(Path.GetDirectoryName(run.Path), history, StringComparison.OrdinalIgnoreCase)) &&
             (Characters.Count == 0 || Characters.Contains(run.Character)) &&
             (Outcome.Length == 0 || Outcome == run.Outcome)).ToList();
@@ -55,6 +69,7 @@ internal sealed class RunFilters
         if (value is null || value.Profile is < All or > 3 || !Outcomes.Contains(value.Outcome)
             || value.Characters is null || value.Characters.Any(c => c is null))
             throw new InvalidDataException("对局筛选设置无效");
+        if (!Limits.Contains(value.RunLimit)) value.RunLimit = DefaultLimit;
         return value;
     }
 

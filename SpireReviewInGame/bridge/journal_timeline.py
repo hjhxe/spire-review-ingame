@@ -85,14 +85,14 @@ def action_for(plan, folder, sn, frame, kind, actual, chosen, schema):
     return {k: v for k, v in actual.items() if k not in ("chosen", "chosen_label")}, -1
 
 
-def _decode(plan, ledger, folder, backend, vocab, check):
+def _decode(plan, ledger, folder, backend, vocab, check, on_frame):
     result = {}
-    for path, sn, kind, auto in plan.entries(folder):
+    for (path, sn, kind, auto), payload in plan.verified_entries(folder):
         check()
         key = folder.name, sn
         meta = plan.frames[key]
         try:
-            frame = backend.decode(path.read_bytes())
+            frame = backend.decode(payload)
             name = review.kind_key(backend.schema.Kind(frame.kind).name)
             if (kind and kind != name) or (meta.get("kind") and name != meta["kind"]):
                 raise ValueError("画面种类不一致")
@@ -105,6 +105,9 @@ def _decode(plan, ledger, folder, backend, vocab, check):
         except (ValueError, OSError, KeyError, IndexError) as exc:
             if key not in plan.combat_frames:
                 plan.warn(f"第 {meta['floor']} 层画面校验失败（{exc}）。")
+        else:
+            if on_frame is not None:
+                on_frame(key, frame)
     return result
 
 
@@ -123,8 +126,8 @@ def _bound_special_card(frame, picked, item, s, vocab):
 
 
 def _unchanged_reward_return(plan, available, opening, choice, s):
-    # A close is logged even when the choice is still available. It can be
-    # omitted in practice only after witnessing the same untouched menu.
+    # A close is logged even when the choice is still available. An unchanged
+    # menu alone proves the return, not whether this was the final skip.
     session, n = opening
     back = (session, n + 2)
     if (choice != (session, n + 1) or any(k not in available or k in plan.synthetic
@@ -371,7 +374,8 @@ def _room_outcomes(plan, available, schema, vocab, *, confirm_entry=None):
             _bind_grid_gains(plan, available, event, keys, schema, vocab)
 
 
-def prepare(plan, run, backend, sessions, *, check=lambda: None, replay=None, model=None, combat_log=None):
+def prepare(plan, run, backend, sessions, *, check=lambda: None, replay=None, model=None, combat_log=None,
+            on_frame=None):
     """One immutable mapping for previews, floor workers, replay and practice."""
     if combat_log is not None and run.get("win") is True:
         import combat_actions
@@ -383,7 +387,7 @@ def prepare(plan, run, backend, sessions, *, check=lambda: None, replay=None, mo
     plan.children = {}
     available = {}
     for folder in sessions:
-        available.update(_decode(plan, ledger, folder, backend, vocab, check))
+        available.update(_decode(plan, ledger, folder, backend, vocab, check, on_frame))
     _bind(plan, available, backend, vocab)
     if replay is not None:
         replay.ledger = ledger
@@ -488,8 +492,25 @@ def _matching_start(plan, key, end, begin, attempt, frame, schema, vocab):
             and verify_start_effects(event["after"], state, frame, schema, vocab))
 
 
-def verify_results(plan, records, flows, session, schema, vocab):
+def _verified_preview(plan, session, sn, later, claims):
+    """Both visits must be distinct journal transactions on the same reward."""
+    first, second = claims.get(sn), claims.get(later)
+    if (not first or not second or first.get("returned_frame") != sn + 1
+            or any(type(c.get("pos")) is not int or c["pos"] < 0 for c in (first, second))
+            or first["seq"] >= second["seq"] or first["type"] != "card"
+            or any(first[k] != second.get(k) for k in ("instance", "act", "floor", "type", "pos"))):
+        return False
+    for item, serial in ((first, sn), (second, later)):
+        if (item["open_frame"] != serial - 1 or item["card_frames"] != [serial] or item["rerolled"]
+                or (session, serial - 1) in plan.blocked
+                or any((session, n) in plan.synthetic for n in (serial - 1, serial))):
+            return False
+    return True
+
+
+def verify_results(plan, records, flows, session, schema, vocab, *, reopens=None, claims=None):
     """A correct click cannot establish an outcome by itself."""
+    from choice_flow import ChoiceFlow
     from journal_bind import verify_state
     by_serial = {r[0]: r[3] for r in records}
     child_groups = defaultdict(list)
@@ -511,6 +532,12 @@ def verify_results(plan, records, flows, session, schema, vocab):
                 plan.blocked[key] = "下一次选牌前的状态与操作结算不一致"
             else:
                 plan.blocked[key] = "同一奖励还有后续选择，本步不单独估值"
+        elif (flow.status == "cancelled" and key not in plan.blocked
+              and event["kind"] == "CARDREWARD" and event["verb"] == "SKIP"
+              and reopens and sn in reopens and _verified_preview(plan, session, sn, reopens[sn], claims)):
+            # Preserve the first reveal (including its model result) for luck.
+            # Only a completed choice may schedule alternatives or create a point.
+            flows[sn] = ChoiceFlow("preview")
         elif flow.status != "completed" or flow.end not in by_serial:
             plan.blocked[key] = "已记录操作，但无法确认结算边界"
         elif by_serial[flow.end].gvals[schema.G.IN_COMBAT]:

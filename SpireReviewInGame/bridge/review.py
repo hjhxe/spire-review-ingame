@@ -723,14 +723,17 @@ def offer_content(frame, schema):
     return tuple(offered)
 
 
-def reward_previews(trace, schema):
-    """Cancel earlier close actions once the player returns to the same offer."""
+def reward_reopens(trace, schema, claims=None):
+    """Pair each unchanged exit with the next opening of that exact offer."""
     returns = reward_return_visits(trace, schema)
     if not returns:
-        return set()
+        return {}
     open_visits = defaultdict(list)
-    previews = set()
-    for index, (serial, frame, _) in enumerate(trace):
+    previews = {}
+    for index, (serial, frame, action) in enumerate(trace):
+        if claims is not None and ((index and trace[index - 1][0] != serial - 1)
+                                   or (frame.kind == schema.Kind.MAP and action >= 0)):
+            open_visits.clear()
         if frame.kind not in (schema.Kind.REWARD, schema.Kind.CARD_REWARD, schema.Kind.MAP):
             open_visits.clear()
             continue
@@ -743,18 +746,32 @@ def reward_previews(trace, schema):
         if not offer:
             continue
         key = int(frame.gvals[schema.G.TOTAL_FLOOR]), offer
+        if claims is not None:
+            key += (frame.episode_id, frame.vocab_hash)
         state = reward.payload[schema.GLOBAL_OFFSET:]
         still_open = []
         for earlier, earlier_reward, earlier_opened in open_visits[key]:
-            if state == earlier_reward and earlier_opened >= 0 and opened >= 0 and earlier_opened != opened:
-                # Identical-looking offers can belong to distinct reward entries.
+            # The action index may shift after taking a relic. Different committed
+            # slots prove separate rewards even if the two offers look identical.
+            distinct = state == earlier_reward and earlier_opened >= 0 and opened >= 0 and earlier_opened != opened
+            if claims is not None and earlier in claims and serial in claims:
+                first, second = claims[earlier], claims[serial]
+                if first["instance"] != second["instance"] or (
+                        all(type(c.get("pos")) is int and c["pos"] >= 0 for c in (first, second))
+                        and first["pos"] != second["pos"]):
+                    distinct = True
+            if distinct:
                 still_open.append((earlier, earlier_reward, earlier_opened))
             else:
-                previews.add(earlier)
+                previews[earlier] = serial
         if serial in returns:
             still_open.append((serial, state, opened))
         open_visits[key] = still_open
     return previews
+
+
+def reward_previews(trace, schema):
+    return set(reward_reopens(trace, schema))
 
 
 def seat_context(frame, schema, vocab, names, seat):
@@ -946,7 +963,7 @@ def hand_stars(seat, schema):
 
 
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
-                ledger=None, ledger_vocab=None, route_picks=None, prepared=None):
+                ledger=None, ledger_vocab=None, route_picks=None, prepared=None, preview_menus=None):
     from combat_ledger import observed_input
     from choice_flow import resolve_choices
     from route_branches import landing_action, route_choices
@@ -958,14 +975,19 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
         schema = backend.schema
         records = prepared or list(recorded_decisions(folder, entries, backend, logs, errors,
                                           ledger=ledger, vocab=ledger_vocab))
-        previews = reward_previews([(serial, frame, chosen) for serial, _, _, frame, _, chosen in records], schema)
         plan = getattr(ledger, "journal", None)
+        claims = None
+        if plan is not None:
+            claims = {c["card_frame"]: c for c in getattr(ledger, "claims", ())
+                      if c["session"] == folder.name and c["card_frame"]}
+        previews = reward_reopens([(sn, f, action) for sn, _, _, f, _, action in records], schema, claims)
         flows = resolve_choices(records, schema,
                                 lambda before, picked, after: branch_waits(before, picked, after, backend, ledger_vocab),
                                 previews, journal=plan, session=folder.name)
         if plan is not None:
             from journal_timeline import verify_results
-            verify_results(plan, records, flows, folder.name, schema, ledger_vocab)
+            verify_results(plan, records, flows, folder.name, schema, ledger_vocab,
+                           reopens=previews, claims=claims)
         previous = -1
         pending_by_end = defaultdict(list)
         for pos, (serial, kind, automatic, frame, actual, chosen) in enumerate(records):
@@ -1173,8 +1195,23 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                             except (IndexError, KeyError, ValueError, RuntimeError) as exc:
                                 if len(errors) < 3:
                                     errors.append(f"有路线未完成估值（{type(exc).__name__}）。")
-            if (not blocked and not forced and flow is not None and flow.status == "completed"
-                    and isinstance(backend, SpireNetBackend) and pwin is not None):
+            completed = not blocked and not forced and flow is not None and flow.status == "completed"
+            if (preview_menus is not None and completed and binding is not None and binding[1] == chosen
+                    and not automatic and not row.get("ancient") and vocab is not None
+                    and (kind in ("EVENT", "REST") or kind == "SHOP" and row.get("shop_purchase"))):
+                # The action table, not the recorded top recommendations, defines the menu.
+                from room_replay import RoomReplay
+                legal = room_choice_actions(frame, schema)
+                if len(legal) >= 2 and chosen in legal:
+                    labels = {**prior_labels, chosen: row["chosen"]}
+                    try:
+                        titles = RoomReplay.choice_titles(backend, frame, legal, labels, names, vocab)
+                    except (IndexError, KeyError, TypeError, ValueError, RuntimeError):
+                        # An unreadable optional label must not prevent normal replay and diagnostics.
+                        pass
+                    else:
+                        preview_menus[row["id"]] = row, chosen, titles
+            if completed and isinstance(backend, SpireNetBackend) and pwin is not None:
                 labels = {**prior_labels, chosen: row["chosen"]}
                 if kind == "BUNDLE" and vocab is not None:
                     labels = {index: branch_label(frame, index, schema, vocab, names)
@@ -1263,7 +1300,8 @@ def review_path(rows, *, journal=None):
         retained.extend(attempt)
     visible = visible_steps(retained)
     for row, following in zip(visible, visible[1:]):
-        if row["chosen"] and not row.get("incomplete_group") and row["session"] == following["session"]:
+        if (row["chosen"] and not row.get("incomplete_group") and row.get("choice_status") != "preview"
+                and row["session"] == following["session"]):
             row["action_after_hp"] = following["hp"]
             if row["model"] == following["model"]:
                 row["action_after_pwin"] = following["pwin"]
@@ -1352,6 +1390,17 @@ def _logged_fight(attempts, encounters, terminal):
     }
 
 
+def report_header(run, run_path):
+    player = next(iter(run.get("players") or []), {})
+    name = char_key(player.get("character"))
+    when = run.get("start_time")
+    stamp = dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if isinstance(when, (int, float)) else run_path.stem
+    return dict(
+        title=f"{CHARACTERS.get(name, asset_name(player.get('character')) or '对局')} · A{run.get('ascension', '—')}",
+        result="弃局" if run.get("was_abandoned") else "通关" if run.get("win") else "未通关",
+        date=stamp, version=run.get("build_id") or "", character=name)
+
+
 def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log=(), *,
                     finished_sources=None, combat_log=None, journal=None):
     from review_nodes import timeline as review_timeline
@@ -1369,8 +1418,6 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
             if last is not None and rows[last].get("combat_attempt") == terminal["attempt"]:
                 rows = rows[:last + 1]
     rows = [dict(row) for row in rows]
-    player = next(iter(run.get("players") or []), {})
-    name = char_key(player.get("character"))
     if rows and rows[0]["floor"] > 1:
         warnings.append(f"最早可用的录制在第 {rows[0]['floor']} 层。")
     rows, restarted = review_path(rows, journal=journal)
@@ -1422,12 +1469,8 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         warnings.insert(0, f"第 {floors} 层房间重新进入，已按最后一次选择计入。")
     if summary := alternative_warning(points, finished_sources):
         warnings.insert(0, summary)
-    when = run.get("start_time")
-    stamp = dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if isinstance(when, (int, float)) else run_path.stem
     return dict(
-        title=f"{CHARACTERS.get(name, asset_name(player.get('character')) or '对局')} · A{run.get('ascension', '—')}",
-        result="弃局" if run.get("was_abandoned") else "通关" if run.get("win") else "未通关",
-        date=stamp, version=run.get("build_id") or "", character=name, points=points,
+        **report_header(run, run_path), points=points,
         history=history, decisions=rows, battles=battles, warnings=warnings, rewards=reward_log,
         live_results=sum(bool(row.get("live_result")) for row in rows),
         reconstructed_steps=sum(bool(row.get("reconstructed")) for row in rows),

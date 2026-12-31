@@ -71,6 +71,13 @@ Check(!exact.Visible && !round.Disabled, "a forced end turn cannot be an exact h
 Show("""{"id":"s:75/action/13","floor":2,"round":4,"decision_verb":"PLAY_CARD","combat_seq":13,"reconstructed":true}""");
 exact.Click();
 Check(PracticeBranch.Args == (4, 13, "s", 75L), "next turn on the same scan keeps its own round and sequence");
+foreach (var button in new[] { round, exact }) {
+    Show("""{"id":"t:4","floor":18,"round":2,"kind":"COMBAT"}""");
+    bar.Hide();
+    PracticeBranch.TakeOver = null;
+    button.Click();
+    Check(PracticeBranch.TakeOver == null, $"a late press cannot launch hidden practice: {button.Text}");
+}
 bar.ShowForPoint("test.run", JsonSerializer.Deserialize<Position>(
     """{"review_kind":"route","review_source":"s:54","floor":8,"stage":"商店奖励"}""",
     new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!, isCombat: false, isCombatStepTab: false);

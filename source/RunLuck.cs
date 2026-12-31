@@ -11,7 +11,7 @@ internal sealed partial class RunRating
 
     // Outcomes already have their own simulated expectation.
     private static readonly (string Name, double Baseline)[] Sources =
-        [("战斗", -1.52), ("选牌", 3.40), ("事件", 0.60), ("商店", 5.30), ("随机结果", 0)];
+        [("战斗", -1.52), ("选牌", 2.50), ("事件", 0.60), ("商店", 2.00), ("随机结果", 0)];
 
     public readonly record struct LuckPart(string Name, int Count, double Points);
     public IReadOnlyList<LuckPart> LuckParts { get; private set; } = [];

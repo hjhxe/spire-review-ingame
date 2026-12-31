@@ -48,7 +48,7 @@ internal sealed partial class ReviewView
 
     // Older reports may lack counters even when combat-actions.jsonl is available.
     private bool MissingLegacyCombat(int floor) => _report?.Legacy == true &&
-        (_queueRun != _reviewedRun || _recorded == null ? _report.CacheFormat == 12 : !_recorded.ContainsKey(floor));
+        (RecordedFor(_reviewedRun) is { } recorded ? !recorded.ContainsKey(floor) : _report.CacheFormat == 12);
 
     // Only pair an explicit end with the same final attempt. Missing HP stays unknown.
     // The bridge independently verifies the baseline and validates persistent cache.
@@ -91,7 +91,7 @@ internal sealed partial class ReviewView
     private IEnumerable<string>? ActualPotions(Position p)
     {
         var listed=p.Battle?.PotionsUsed;
-        var fight=_queueRun==_reviewedRun ? _recorded?.GetValueOrDefault(p.Floor) : null;
+        var fight=RecordedFor(_reviewedRun)?.GetValueOrDefault(p.Floor);
         if(fight?.Hp is not int hp || p.Battle?.Actual!=hp || fight.Session.Length==0
             || fight.Session!=p.Session || fight.PotionIds.Count<=(listed?.Count??0))return listed;
         return fight.PotionIds.Select(id=>CombatReviewPanel.ResolvePotionName(id,id)).ToArray();
@@ -114,25 +114,21 @@ internal sealed partial class ReviewView
         header.MoveChild(_autoInfo,1);header.MoveChild(_pause,2);
     }
 
-    private void TickReplayQueue(bool pauseOnReturn = false)
+    // The queue belongs to the run being analyzed. Browsing another report
+    // may change focus, but cannot choose this path or replace these jobs.
+    private bool TickBattleJobs(string path, Report? report, bool legacy, bool pauseOnReturn)
     {
-        string? path=_overlay.Visible && _report!=null ? _reviewedRun : null;
-        if(_queueRun!=path){
+        if (_queueRun != path)
+        {
+            if (_queueRun != null) StopBattleWork();
             _combatPanel.DropOtherRun(path);
-            _scanCancel?.Cancel(); _scanCancel?.Dispose(); _scanCancel=null;
-            _scan=null; _recorded=null; _scanError="";
-            _diffRequested.Clear();
-            _queueRun=path; _paused=_cacheScanned=false; _jobs=Array.Empty<int>();
-            _queueDirty=_dirty=true;
-            if (path != null && _report?.Legacy == false && !pauseOnReturn)
-                foreach (var key in _resultsAB.Keys.Where(k => k.path == path && k.start is 0 or 1).ToArray())
-                    _resultsAB.Remove(key);
-            if(path!=null)
-                foreach(var k in _errorsAB.Keys.Where(k=>k.path==path && k.start is 0 or 1).ToArray())
-                    _errorsAB.Remove(k);
-        }
-        if(path==null){
-            _autoInfo.Hide();_pause.Hide();return;
+            _queueRun = path;
+            _paused = _cacheScanned = false;
+            _recorded = _inventories.GetValueOrDefault(path);
+            _inventoryErrors.Remove(path);
+            _queueDirty = _dirty = true;
+            foreach (var key in _errorsAB.Keys.Where(k => k.path == path && k.start is 0 or 1).ToArray())
+                _errorsAB.Remove(key);
         }
         if(pauseOnReturn){
             _paused=true;
@@ -145,14 +141,18 @@ internal sealed partial class ReviewView
         }
         // Progress and counts do not need a redraw on every game frame.
         ulong now=Time.GetTicksMsec();
-        if(!_queueDirty && _scan is {IsCompleted:true} && _recorded!=null &&
-           now<_statusAt && (!_combatPanel.Busy || _combatPanel.Automatic))return;
+        if (!_queueDirty && _recorded != null && now < _statusAt &&
+            (_combatPanel.Automatic || (!_combatPanel.Busy && _reportTask != null))) return true;
         _statusAt=now+150;
         if(_queueDirty){
-            _jobs=Battles(_report!).Select(f=>f.Floor).ToArray();
+            _jobs=report == null ? Array.Empty<int>() : Battles(report).Select(f=>f.Floor).ToArray();
             _queueDirty=false;
         }
-        if(_jobs.Length==0){_autoInfo.Hide();_pause.Hide();return;}
+        if (_jobs.Length == 0 && report != null)
+        {
+            _autoInfo.Hide(); _pause.Hide();
+            return _combatPanel.Busy;
+        }
         _autoInfo.Visible=true;
         if(_recorded==null && _scanError.Length==0){
             if(_scan==null){
@@ -160,16 +160,26 @@ internal sealed partial class ReviewView
                 var token=_scanCancel.Token;
                 _scan=Task.Run(()=>RecordedFloors(path,token),token);
             }
-            if(!_scan.IsCompleted){_autoInfo.Text="检查战斗录制…";_pause.Hide();return;}
-            try { _recorded=_scan.GetAwaiter().GetResult(); }
-            catch(Exception e){ _scanError="无法读取战斗录制："+e.Message; }
+            if(!_scan.IsCompleted){_autoInfo.Text="检查战斗录制…";_pause.Hide();return true;}
+            try { _inventories[path] = _recorded = _scan.GetAwaiter().GetResult(); }
+            catch(Exception e){ _inventoryErrors[path] = _scanError="无法读取战斗录制："+e.Message; }
             _dirty=true;
         }
-        bool legacy = _report!.Legacy;
         if (!legacy && !_cacheScanned && !_paused && !_combatPanel.Busy && _recorded is { Count: > 0 })
         {
             _cacheScanned = true;
-            _combatPanel.ReadCaches(path, _jobs.Where(_recorded.ContainsKey).ToArray());
+            // On the first analysis load the battle cache alongside the report.
+            // Only verified report floors may be dispatched for simulation.
+            var floors = report == null ? _recorded.Keys.Order() : _jobs.Where(_recorded.ContainsKey);
+            var missing = floors.Where(f => !_resultsAB.ContainsKey((path, f, 1)) ||
+                !_resultsAB.ContainsKey((path, f, 0))).ToArray();
+            if (missing.Length > 0) _combatPanel.ReadCaches(path, missing);
+        }
+        if (report == null)
+        {
+            _autoInfo.Text = _combatPanel.ReadingCaches ? "读取战斗缓存…" : "等待战斗明细…";
+            _pause.Hide();
+            return true;
         }
         int focus = InLab && _run == path ? _floor : 0;
         if (_combatPanel.WaitingForMemory)
@@ -179,7 +189,7 @@ internal sealed partial class ReviewView
         var replay = QueueStatus(path, _jobs, 1, legacy ? 0 : focus);
         var diff = QueueStatus(path, DecisionFloors, 0, focus);
         // Only the legacy analyzer waits for the report and all automatic replays.
-        bool analyzing = _reportTask!=null || _pendingAnalysis!=null || _readTask!=null || _listTask!=null;
+        bool analyzing = _reportTask!=null || _pendingAnalysis!=null;
         if (legacy && (analyzing || replay.Next > 0) && _combatPanel.AutomaticDiff)
             _combatPanel.StopAutomatic();
         bool focusedReplay = focus > 0 && replay.Next == focus && diff.Next != focus;
@@ -192,7 +202,7 @@ internal sealed partial class ReviewView
             _combatPanel.Request(path, pending.Next, comparing ? 0 : 1, automatic:true, legacy:true);
             _dirty=true;
         }
-        _pause.Visible=pending.Next>0;
+        _pause.Visible=replay.Next>0 || diff.Next>0;
         _pause.Text=_paused?"继续":"暂停";
         string state=_combatPanel.ReadingCaches ? "读取缓存中" : pending.Next!=0 ? _paused?"已暂停":_combatPanel.ManualBusy?"手动优先":
             waiting?"等待整局分析":$"第 {pending.Next} 层" :
@@ -210,9 +220,10 @@ internal sealed partial class ReviewView
                 _autoInfo.TooltipText=$"{AiTakeover} {replay.Done}/{replay.Total} · AI 分歧 {diff.Done}/{diff.Total}\n"+_combatPanel.Progress;
             }
         }
+        return _combatPanel.Busy || replay.Next > 0 || diff.Next > 0;
     }
 
-    private IReadOnlyList<int> DecisionFloors => _report?.Legacy == true ? _diffRequested : _jobs;
+    private IReadOnlyList<int> DecisionFloors => _analysisPreview?.Legacy == true ? _diffRequested : _jobs;
 
     // Comparisons already tied to the primary reuse its inference results.
     // Only new T1 jobs on distinct floors justify loading another model.
@@ -298,14 +309,15 @@ internal sealed partial class ReviewView
     {
         var key=(_run!,p.Floor,1);
         var sim=_resultsAB.GetValueOrDefault(key);
-        var record=_queueRun==_run?_recorded?.GetValueOrDefault(p.Floor)?.Hp:null;
+        var record=RecordedFor(_run)?.GetValueOrDefault(p.Floor)?.Hp;
         var actual=p.Battle?.Actual??record;
         var end=Num(sim,"playerFinalHp");
         var ai=Num(sim,"modelFinalHp");
         bool failed=_errorsAB.TryGetValue(key,out var reason);
-        bool missing=_queueRun==_run && _recorded!=null && !_recorded.ContainsKey(p.Floor);
-        string state=reason==CombatReviewPanel.Stopped?"已停止":failed?"重打失败":Valid(sim)?"缺血量":_scanError!=""?"读取失败":missing?"缺录制":
-            _combatPanel.Running(_run,p.Floor,1)?"重打中":_paused?"已暂停":"排队中";
+        bool missing=RecordedFor(_run) is { } recorded && !recorded.ContainsKey(p.Floor);
+        string scanError = InventoryError(_run);
+        string state=reason==CombatReviewPanel.Stopped?"已停止":failed?"重打失败":Valid(sim)?"缺血量":scanError!=""?"读取失败":missing?"缺录制":
+            _combatPanel.Running(_run,p.Floor,1)?"重打中":_queueRun!=_run?"未分析":_paused?"已暂停":"排队中";
         if(failed || !Yes(sim,"ok") || Num(sim,"floor")!=p.Floor || Num(sim,"fromTurn")!=1 || Num(sim,"maxTurns")!=0)
             ai=null;
         if(actual.HasValue && end.HasValue && actual.Value!=end.Value){
@@ -314,7 +326,7 @@ internal sealed partial class ReviewView
         string name=p.Encounter.Length>0?p.Encounter:p.Stage.Length>0?p.Stage:"战斗";
         if(name.StartsWith('与') && name.EndsWith("战斗") && name.Length>3)name=name[1..^2];
         var win=p.ReviewKind=="fight"?p.Change:p.Battle?.ActualWin-p.Battle?.Before;
-        return new Fight(p,name,win,actual,ai,state,reason??(_scanError!=""?_scanError:missing?"缺少本场战斗动作录制":""));
+        return new Fight(p,name,win,actual,ai,state,reason??(scanError!=""?scanError:missing?"缺少本场战斗动作录制":""));
     }
     private double? Metric(Fight f)=>_order switch{
         SortBy.Gap=>f.Gap,SortBy.Damage=>-f.Damage,_=>f.Win

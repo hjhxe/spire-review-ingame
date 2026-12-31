@@ -60,10 +60,11 @@ internal sealed partial class ReviewView
     private void ReceiveCombat(string run,int floor,int start,JsonElement result,string error)
     {
         var key=(run,floor,start);
-        if(run!=_reviewedRun) return;
+        if(run!=_analysisRun?.Path || _pendingAnalysis!=null) return;
         if(error.Length!=0) _errorsAB[key]=error;
         else { _errorsAB.Remove(key); _resultsAB[key]=result; }
-        _dirty=_queueDirty=true;
+        _queueDirty=true;
+        if (run == _reviewedRun) _dirty=true;
     }
     private void SwitchLab(Tab tab,ref string? selection)
     {
@@ -141,7 +142,14 @@ internal sealed partial class ReviewView
     }
     private void RequestLab(int start)
     {
-        if(_combatPanel.ManualBusy || string.IsNullOrEmpty(_run)) return;
+        if (_combatPanel.ManualBusy || ViewingOtherRun || _analysisBlocked || _browseRead != null ||
+            _report == null || _run == null || SelectedRun is not { } run || run.Path != _run) return;
+        if (_analysisRun == null)
+        {
+            _analysisRun = run;
+            _analysisPreview = _report;
+            UpdateActions();
+        }
         _errorsAB.Remove((_run,_floor,start));
         _combatPanel.Request(_run,_floor,start,legacy: _report?.Legacy == true);
         _dirty=true;
@@ -187,7 +195,7 @@ internal sealed partial class ReviewView
             _practiceBar.ShowForPoint(_run, hand, isCombat: true, isCombatStepTab: true);
         Overview(floors,at);
         BattleHeader(floors,at);
-        if(_combatPanel.ManualBusy){
+        if(_combatPanel.ManualBusy && !ViewingOtherRun){
             var job=Row(_lab,8);
             _labStatus=TextCell(job,_combatPanel.Progress,16,Mark);
             Pick(job,"停止",_combatPanel.Stop);
@@ -537,7 +545,7 @@ internal sealed partial class ReviewView
         if(next?.Hp is {} life)return (int)life;
         if(Valid(d) && t>Num(d,"totalTurns"))return null;
         if(_hands.Length>0 && t==_hands.Max(h=>h.Round) &&
-            (_report?.Points.FirstOrDefault(p=>p.Floor==_floor && p.Battle!=null)?.Battle?.Actual ?? (_queueRun==_run?_recorded?.GetValueOrDefault(_floor)?.Hp:null)) is {} final)return (int)final;
+            (_report?.Points.FirstOrDefault(p=>p.Floor==_floor && p.Battle!=null)?.Battle?.Actual ?? RecordedFor(_run)?.GetValueOrDefault(_floor)?.Hp) is {} final)return (int)final;
         return null;
     }
     private static int? ReplayHp(JsonElement replay,int t)

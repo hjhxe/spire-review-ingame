@@ -53,8 +53,9 @@ internal sealed class CombatReviewPanel : IDisposable
     public bool ReadingCaches => Busy && _start < 0;
     public bool AutomaticDiff => Automatic && _start == 0 && _cts is { IsCancellationRequested: false };
     public bool AutomaticReplay => Automatic && _start > 0 && _cts is { IsCancellationRequested: false };
+    public bool Running(string? path) => _cts is { IsCancellationRequested: false } && _activeRunPath == path;
     public bool Running(string? path, int floor, int start) =>
-        _cts is { IsCancellationRequested: false } && _activeRunPath == path && _activeFloor == floor && _start == start;
+        Running(path) && _activeFloor == floor && _start == start;
     private (string path, int floor, int start, bool legacy)? _priority;
     public bool Waiting(string? path, int floor, int start) =>
         _priority is { } next && next.path == path && next.floor == floor && next.start == start;

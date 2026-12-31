@@ -10,6 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SpireReviewInGame/bridge"))
 import review
+import progressive
 from choice_flow import resolve_choices
 from review_nodes import timeline
 
@@ -54,13 +55,14 @@ def flows(records, previews=()):
     return resolve_choices(records, s, lambda a, pick, b: review.branch_waits(a, pick, b, Backend()), previews)
 
 
-def scan(records, *, inference=True, deferred=False, route_picks=None):
+def scan(records, *, inference=True, deferred=False, route_picks=None, ledger=None):
     scheduled = []
 
     def score(backend, pending, following, session, serial, *args):
         scheduled.append((pending[3]['serial'], serial))
         yield
-        return [{"label": "actual", "played": True, "win": .5}]
+        return [{"label": "actual", "played": True, "win": .5},
+                {"label": "other", "played": False, "win": .4}]
 
     errors = []
     backend = Backend()
@@ -71,12 +73,118 @@ def scan(records, *, inference=True, deferred=False, route_picks=None):
         rows = []
         jobs = []
         for row, work in review.scan_frames(Path('test-session'), [1], backend, {}, 'FOOL', errors,
-                                            defer=deferred, route_picks=route_picks):
+                                            defer=deferred, route_picks=route_picks, ledger=ledger):
             rows.append(row)
             jobs.extend((next(r for r in rows if r["id"] == origin), field, job) for origin, field, job in work)
         for row, field, job in jobs:
             row[field] = review.finish_scores(job)
     return rows, scheduled, errors
+
+
+class RewardReopenTests(unittest.TestCase):
+    def visits(self, *, direct=False, final="PICK_OFFER_CARD", times=2):
+        import journal_timeline as jt
+        records, ops, bindings, sources = [], [], {}, {}
+        state = "list"
+        for index in range(times):
+            if index and not direct:
+                records.append(record(len(records) + 1, "REWARD", state))
+                state += "-relic"
+            opening = len(records) + 1
+            verb = "SKIP" if index < times - 1 else final
+            records.extend([record(opening, "REWARD", state), record(opening + 1, "CARDREWARD", "cards", verb)])
+            for sn, kind in [(opening, "REWARD"), (opening + 1, "CARDREWARD")]:
+                key = "test-session", sn
+                op = dict(stream="game", id=sn, seq=sn, kind=kind, act=0, floor=16,
+                          before=dict(gold=1), after=dict(gold=1), verb="CHOOSE_OPTION", data=dict(type="card", pos=3))
+                if kind == "CARDREWARD":
+                    op.update(parent=opening, verb=verb, data=dict(skipped=verb == "SKIP", cards=[]))
+                ops.append(op)
+                bindings[key] = op, 0
+                sources[jt.identity(op)] = key
+        records.append(record(len(records) + 1, "REWARD", state if final == "SKIP" else "end", "PROCEED"))
+        frames = {("test-session", r[0]): {} for r in records}
+        plan = SimpleNamespace(bindings=bindings, sources=sources, blocked={}, settlements={}, frames=frames,
+                               order={k: k[1] for k in frames}, actions=ops, missing={}, restored=set(), synthetic={})
+        ledger = jt.make_ledger(plan, {})
+        jt._claim_records(plan, ledger, {("test-session", r[0]): (r[3],) for r in records}, s, None)
+        return records, ledger
+
+    def analyze(self, records, ledger, **options):
+        import journal_timeline as jt
+        with (patch.object(review, "offer_content", side_effect=lambda f, _: (f.payload,)),
+              patch("journal_bind.verify_state", return_value=True)):
+            rows, jobs, errors = scan(records, ledger=ledger, **options)
+        self.assertFalse(errors)
+        rows = jt.timeline(ledger.journal, rows, {})
+        rows, _ = review.review_path(rows, journal=ledger.journal)
+        return rows, timeline(rows, [])[0], jobs
+
+    def test_only_final_choice_scored_in_preview_sync_and_floor_workers(self):
+        for direct, final, times in [(False, "PICK_OFFER_CARD", 2), (True, "SKIP", 3)]:
+            records, ledger = self.visits(direct=direct, final=final, times=times)
+            for infer, deferred in ((False, False), (True, False), (True, True)):
+                rows, points, jobs = self.analyze(records, ledger, inference=infer, deferred=deferred)
+                cards = [r for r in rows if r["kind"] == "CARDREWARD"]
+                self.assertEqual([r["choice_status"] for r in cards], ["preview"] * (times - 1) + ["completed"])
+                self.assertEqual(len({r["journal_id"] for r in rows if "journal_id" in r}), len(ledger.journal.actions))
+                self.assertEqual([p["review_source"] for p in points], [cards[-1]["id"]])
+                self.assertEqual(jobs, [(cards[-1]["serial"], rows[-1]["serial"])] if infer else [])
+                self.assertEqual((rows[0]["action_after_pwin"], cards[0]["pwin"]), (.5, .5))
+                self.assertNotIn("action_after_pwin", cards[0])
+                self.assertNotIn("observation", cards[0])
+                self.assertEqual(review.alternative_warning(points, None if infer else set()), "")
+
+    def test_no_reopening_keeps_a_real_skip(self):
+        records, ledger = self.visits(times=1, final="SKIP")
+        self.assertEqual(ledger.claims[0]["returned_frame"], 3)
+        rows, points, jobs = self.analyze(records, ledger)
+        self.assertEqual(rows[1]["choice_status"], "completed")
+        self.assertEqual([p["review_source"] for p in points], [rows[1]["id"]])
+        self.assertEqual(jobs, [(2, 3)])
+
+    def test_same_cards_in_other_reward_or_different_offers_are_separate(self):
+        for change in ("slot", "stream", "offer", "episode"):
+            records, ledger = self.visits()
+            if change == "slot":
+                ledger.claims[1]["pos"] += 1
+            elif change == "stream":
+                ledger.claims[1]["instance"] = "other"
+            elif change == "offer":
+                records[-2][3].payload += b"changed"
+            else:
+                records[-2][3].episode_id += 1
+            rows, points, _ = self.analyze(records, ledger)
+            self.assertEqual(rows[1]["choice_status"], "completed")
+            self.assertEqual(len(points), 2)
+
+    def test_no_preview_without_two_verified_claims_and_unchanged_return(self):
+        for problem in ("returned_frame", "position", "reroll", "missing", "synthetic"):
+            records, ledger = self.visits()
+            if problem == "returned_frame":
+                ledger.claims[0].pop("returned_frame")
+            elif problem == "position":
+                ledger.claims[1]["pos"] = -1
+            elif problem == "reroll":
+                ledger.claims[1]["rerolled"] = True
+            elif problem == "missing":
+                ledger.claims.pop()
+            else:
+                ledger.journal.synthetic["test-session", 5] = b""
+            rows, points, _ = self.analyze(records, ledger)
+            self.assertEqual(rows[1]["choice_status"], "unverified", problem)
+            self.assertEqual(len(points), 2)
+            self.assertIn("估值不完整", review.alternative_warning(points))
+
+    def test_missing_final_settlement_stays_visible_on_both_passes(self):
+        records, ledger = self.visits()
+        for _ in range(2):
+            rows, points, jobs = self.analyze(records[:-1], ledger)
+            self.assertEqual(rows[1]["choice_status"], "preview")
+            self.assertEqual(rows[-1]["choice_status"], "unverified")
+            self.assertEqual([p["review_source"] for p in points], [rows[-1]["id"]])
+            self.assertFalse(jobs)
+            self.assertIn("1 个选择的备选估值不完整", review.alternative_warning(points))
 
 
 class PolicyTests(unittest.TestCase):
@@ -129,6 +237,84 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(review.preferred_action(actions, 3), 1)
         self.assertIsNone(review.preferred_action([dict(row=0), dict(row=1, prob=float('nan'))], 2))
         self.assertEqual(review.preferred_action([dict(row=1, prob=.5), dict(row=0, prob=.5)], 2), 1)
+
+
+class MenuPreviewTests(unittest.TestCase):
+    def scan_menu(self, kind, *, verified=True, bound=True, ancient=False, ai=True):
+        first = record(1, kind, "entry")
+        frame, log = first[3:5]
+        log.update(chosen_label="选项 1：同名", top3=[dict(row=2, label="选项 2：同名", prob=.9 if ai else None)])
+        if ancient:
+            frame.gvals[s.G.EVENT_FLAGS] = s.EventFlag.ANCIENT
+        actions = np.repeat(frame.table(s.Table.ACTIONS), 4, axis=0)
+        actions[:, s.ActionCol.VERB] = [s.Verb.CHOOSE_OPTION, s.Verb.DISCARD_POTION,
+                                        s.Verb.CHOOSE_OPTION, s.Verb.PROCEED]
+        actions[:, s.ActionCol.SRC_TABLE] = s.Table.OPTIONS
+        actions[2, s.ActionCol.SRC_ROW] = 1
+        options = np.zeros((2, s.N_COLS[s.Table.OPTIONS]), dtype='<i4')
+        tables = {s.Table.ACTIONS: actions, s.Table.OPTIONS: options}
+        frame.table = lambda t, get=frame.table: tables[t] if t in tables else get(t)
+        frame.n_actions = len(actions)
+        records = [first, record(2, kind, "result", "PROCEED", automatic=True)]
+        key = "room", 1
+        op = dict(kind=kind, after={})
+        journal = SimpleNamespace(bindings={key: (op, 0)} if bound else {}, blocked={}, settlements={},
+                                  frames={key: {}, ("room", 2): {}})
+        backend = Backend()
+        backend.vocab = lambda: SimpleNamespace(name=lambda *_: "test")
+        menus = {}
+        with patch("journal_bind.verify_state", return_value=verified):
+            rows = {row["id"]: row for row, _ in review.scan_frames(
+                Path("room"), [], backend, {}, "DEFECT", [], prepared=records,
+                ledger=SimpleNamespace(journal=journal), preview_menus=menus)}
+        return rows, menus
+
+    def test_menu_uses_legal_actions_and_keeps_inference_separate(self):
+        for kind, leave in (("REST", "离开火堆"), ("SHOP", "离开商店"), ("EVENT", None)):
+            with self.subTest(kind=kind):
+                rows, menus = self.scan_menu(kind)
+                points, _ = timeline(list(rows.values()), [])
+                progressive._preview_choices(points, rows, menus, set())
+                point, = [p for p in points if p.get("review_kind") == "choice"]
+                expected = [dict(action=0, label="同名（选项 1）", played=True, ai=False, win=None),
+                            dict(action=2, label="同名（选项 3）", played=False, ai=True, win=None)]
+                if leave:
+                    expected.append(dict(action=3, label=leave, played=False, ai=False, win=None))
+                self.assertEqual(point["preview_choices"], expected)
+                self.assertEqual(point["choice_results"], [])
+                self.assertFalse(review.complete_alternatives(point))
+                self.assertFalse(any("preview_choices" in row for row in rows.values()))
+                self.assertFalse(any("preview_choices" in p for p in timeline(list(rows.values()), [])[0]))
+
+    def test_only_verified_bound_ordinary_menus(self):
+        for options in (dict(verified=False), dict(bound=False), dict(ancient=True)):
+            with self.subTest(options=options):
+                self.assertFalse(self.scan_menu("EVENT", **options)[1])
+
+    def test_floor_replacement_failure_and_completion(self):
+        rows, menus = self.scan_menu("REST", ai=False)
+        source = "room:1"
+        initial = rows[source]
+        def view(finished=(), **changes):
+            point = dict(review_kind="choice", review_source=source, choice_results=[]) | changes
+            progressive._preview_choices([point], rows, menus, finished)
+            return point.get("preview_choices", [])
+
+        initial["pwin"] = None
+        first = view()
+        self.assertTrue(first)
+        self.assertFalse(any(c["ai"] for c in first))
+        rows[source] = dict(initial, pwin=.5, ai_action=0)
+        self.assertTrue(view()[0]["ai"])
+        self.assertFalse(first[0]["ai"])
+        self.assertFalse(view({source}, replay_status="实选结果与录像不一致"))
+        self.assertFalse(view(choice_results=[dict(action=0, win=.5)]))
+        self.assertFalse(view(observation="journal_only"))
+        for change in (dict(pwin=None), dict(state_fingerprint="other"), dict(choice_status="unverified"),
+                       dict(choice_result="room:3")):
+            with self.subTest(change=change):
+                rows[source] = dict(initial, **({"pwin": .5} | change))
+                self.assertFalse(view())
 
 
 class FirstEventTests(unittest.TestCase):

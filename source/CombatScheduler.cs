@@ -91,6 +91,7 @@ internal sealed class CombatScheduler : IDisposable
     public bool ReadingCaches => _primary.ReadingCaches;
     public bool AutomaticDiff => _primary.AutomaticDiff || _second.AutomaticDiff;
     public bool AutomaticReplay => _primary.AutomaticReplay || _second.AutomaticReplay;
+    public bool Running(string? path) => _primary.Running(path) || _second.Running(path);
     public bool Running(string? path, int floor, int start) =>
         _primary.Running(path, floor, start) || _second.Running(path, floor, start);
     public bool Waiting(string? path, int floor, int start) =>

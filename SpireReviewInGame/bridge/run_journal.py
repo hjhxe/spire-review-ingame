@@ -380,11 +380,14 @@ class Journal:
         return not any((event["stream"], n) in self.unsafe for n in (0, event["floor"]))
 
     def entries(self, folder, *, floor=None):
+        return [entry for entry, _ in self.verified_entries(folder, floor=floor)]
+
+    def verified_entries(self, folder, *, floor=None):
+        """Stream the exact bytes that passed the journal check, in play order."""
         import review
         by_number = defaultdict(list)
         for item in review.frame_files(folder):
             by_number[item[1]].append(item)
-        results = []
         for (session, sn), event in self.frames.items():
             if session != folder.name or (floor is not None and event["floor"] != floor):
                 continue
@@ -401,11 +404,10 @@ class Journal:
                 source = next((e for e in candidates if e[0] == path), None)
                 if source is None:
                     self.restored.add((session, sn))
-                results.append((path, sn, event.get("kind", ""), bool(event.get("peek"))))
+                yield (path, sn, event.get("kind", ""), bool(event.get("peek"))), data
                 break
             else:
                 # A missing combat observation is recoverable from the committed inputs.
                 # The battle pass records the gap and reports any actual failure.
                 if (session, sn) not in self.combat_frames:
                     self.warn(f"第 {event.get('floor', 0)} 层存在未取得的决策画面。")
-        return results

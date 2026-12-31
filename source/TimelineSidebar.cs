@@ -51,7 +51,6 @@ internal sealed partial class ReviewView
     private void PickRun(int index)
     {
         if(index<0 || index>=_visibleRuns.Count)return;
-        if(_listTask!=null){ SelectRunRow(); return; }
         _selectedRun=index;
         SelectRunRow();
         Browse();

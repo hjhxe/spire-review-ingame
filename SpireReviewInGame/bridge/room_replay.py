@@ -748,8 +748,23 @@ class RoomReplay:
             position = _committed_redraw(current, trace, position, s, journal, session)
         return current, prefix
 
+    @classmethod
+    def choice_titles(cls, backend, before, legal, labels, names, vocab):
+        """Use the same action identities and labels before and after simulation."""
+        from review_nodes import clean_choice
+
+        titles = {}
+        for index in legal:
+            label = labels.get(index, "")
+            if not label or label.startswith("选择选项 #"):
+                label = cls._label(backend, before, index, names, vocab)
+            titles[index] = clean_choice(label)
+        repeats = Counter(titles.values())
+        return {i: f"{title}（选项 {i + 1}）" if repeats[title] > 1 else title
+                for i, title in titles.items()}
+
     def choices(self, backend, pending, following, session, serial, expected, folder, entries, logs):
-        from review_nodes import clean_choice, deck_changes
+        from review_nodes import deck_changes
 
         before, picked, labels, observed, context = pending
         s = backend.schema
@@ -781,13 +796,7 @@ class RoomReplay:
         names = review.game_choice_titles(backend.mod.parent.parent)
         vocab = backend.vocab()
 
-        titles = {}
-        for index in legal:
-            recorded_label = labels.get(index, "")
-            if not recorded_label or recorded_label.startswith("选择选项 #"):
-                recorded_label = self._label(backend, before, index, names, vocab)
-            titles[index] = clean_choice(recorded_label)
-        repeats = Counter(titles.values())
+        titles = self.choice_titles(backend, before, legal, labels, names, vocab)
         key = f"{session}:native:{observed['serial']}"
         backend.engine.games[key] = context
         try:
@@ -890,8 +899,6 @@ class RoomReplay:
             choices = []
             for index in legal:
                 label = titles[index]
-                if repeats[label] > 1:
-                    label = f"{label}（选项 {index + 1}）"
                 values = scores.get(index, [])
                 # Only identical complete trajectories may supply a single concrete follow-up.
                 if index not in details and len(values) == SAMPLE_BATCHES[0] and len(continuations[index]) == 1:

@@ -13,7 +13,7 @@ internal sealed partial class ReviewView
     private readonly string _filtersFile = Path.Combine(ReviewHome, "run-filters.json");
     private RunFilters _filters = new();
     private RunProfile _profile;
-    private OptionButton _profileMenu = null!, _outcomeMenu = null!;
+    private OptionButton _profileMenu = null!, _outcomeMenu = null!, _runLimitMenu = null!;
     private MenuButton _roleMenu = null!;
     private readonly List<string> _roleKeys = new();
     private readonly Dictionary<string, Texture2D> _roleIcons = new();
@@ -24,14 +24,14 @@ internal sealed partial class ReviewView
     private static int ActiveProfileNumber =>
         SaveManager.Instance is { IsProfileInitialized: true } game ? game.CurrentProfileId : 0;
     private bool RunMenuOpen => _profileMenu.GetPopup().Visible || _roleMenu.GetPopup().Visible ||
-        _outcomeMenu.GetPopup().Visible;
+        _outcomeMenu.GetPopup().Visible || _runLimitMenu.GetPopup().Visible;
 
     private (Button Refresh, ScrollContainer List) MountRunList(VBoxContainer left)
     {
         var top = Row(left, 6);
         TextCell(top, "已结束对局", 18, Gold, 94);
         _runCount = TextCell(top, "", 14, Muted);
-        _clearFilters = Pick(top, "清空筛选", () => { _filters = new(); ChangeFilters(); }, padding: 4);
+        _clearFilters = Pick(top, "清空筛选", () => { _filters.ClearSelection(); ChangeFilters(); }, padding: 4);
         _clearFilters.AddThemeFontSizeOverride("font_size", 14);
         _clearFilters.AddThemeColorOverride("font_color", Gold);
         _clearFilters.AddThemeStyleboxOverride("normal", new StyleBoxEmpty());
@@ -88,7 +88,7 @@ internal sealed partial class ReviewView
         _filterWarning.Visible = false;
         left.AddChild(_filterWarning);
         try { _filters = RunFilters.Load(_filtersFile); }
-        catch (Exception ex) { FilterWarning("无法读取筛选设置，已显示全部对局。", ex); }
+        catch (Exception ex) { FilterWarning("无法读取设置，已恢复默认的最近 50 局。", ex); }
 
         RuleAB(left);
         var list = new ScrollContainer
@@ -293,10 +293,14 @@ internal sealed partial class ReviewView
     private void ShowFilteredRuns()
     {
         UpdateFilterControls();
-        _runCount.Text = $"{_visibleRuns.Count} 局";
-        _runCount.TooltipText = $"共 {_index.Runs.Count} 局，符合条件 {_visibleRuns.Count} 局";
+        var scope = _filters.RunLimit == 0 ? "全部对局" : $"最近 {_filters.RunLimit} 局";
+        _runCount.Text = _listTask != null ? "读取中" : $"{_visibleRuns.Count} 局";
+        _runCount.TooltipText = $"范围 · {scope}　已读取 {_filters.RangeSize(_index.Runs.Count)} 局，符合条件 {_visibleRuns.Count} 局。\n可在设置中更改对局范围。";
         _emptyRuns.Text = _filters.Profile != RunFilters.All && _profile.Parent is null
-            ? "尚未读取到当前游戏档案。" : _index.Runs.Count == 0 ? "没有找到已结束的对局。" : "没有符合条件的对局。";
+            ? "尚未读取到当前游戏档案。" : _listTask != null ? "正在读取已结束的对局…"
+            : _index.Runs.Count == 0 ? "没有找到已结束的对局。"
+            : _filters.RunLimit == 0 ? "没有符合条件的对局。"
+            : $"{scope}中没有符合条件的对局。可清空筛选或在设置中扩大对局范围。";
         _emptyRuns.Visible = _visibleRuns.Count == 0;
         _runs.Visible = !_emptyRuns.Visible;
         RevealRun();

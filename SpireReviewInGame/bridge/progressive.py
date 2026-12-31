@@ -61,7 +61,7 @@ def merge_deep(previous, point, origin, choices):
 
 
 def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, sessions_override=None, replay_dir=None,
-            desktop=False, check_cancelled=lambda: None):
+            desktop=False, check_cancelled=lambda: None, floor_preview=False):
     check_cancelled()
     run = review.read_json(run_path)
     replay = room_replay.RoomReplay(run, replay_dir, desktop) if room_replay.available(run, replay_dir) else None
@@ -74,7 +74,7 @@ def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, ses
         if blocktime in (None, "0"):
             os.environ["KMP_BLOCKTIME"] = "1"
         return _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override,
-                        replay, replay_dir, desktop, check_cancelled)
+                        replay, replay_dir, desktop, floor_preview, check_cancelled)
     finally:
         if blocktime is None:
             os.environ.pop("KMP_BLOCKTIME", None)
@@ -89,15 +89,42 @@ def _prepare_model(backend, character):
     return backend
 
 
+def _preview_choices(points, rows, menus, finished):
+    """Decorate only the display copy. Floor workers replace rows while the menu stays fixed."""
+    for point in points:
+        source = point.get("review_source")
+        if (point.get("review_kind") != "choice" or source not in menus or source in finished
+                or point.get("choice_results") or point.get("observation") == "journal_only"):
+            continue
+        recorded, picked, titles = menus[source]
+        current = rows[source]
+        # Missing live estimates can still be computed. A failed model scan, however,
+        # does not schedule alternatives, so it will never enter the finished set.
+        if (current is not recorded and current.get("pwin") is None
+                or current.get("choice_status") != "completed"
+                or current.get("choice_result") != recorded["choice_result"]
+                or current.get("state_fingerprint") != recorded["state_fingerprint"]):
+            continue
+        point["preview_choices"] = [
+            dict(action=i, label=title, played=i == picked, ai=i == current.get("ai_action"), win=None)
+            for i, title in titles.items()
+        ]
+
+
 def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override,
-             replay, replay_dir, desktop, check_cancelled):
+             replay, replay_dir, desktop, floor_preview, check_cancelled):
     check_cancelled()
     progress("正在按实际存读档核对本局操作…")
-    plan = run_journal.load(review.OUTPUT, run)
     if mod is None:
         raise RuntimeError("缺少 SpireAdvisor，无法解码本局的局面记录。")
     names = review.game_choice_titles(mod.parent.parent)
     history = review.historic_floors(run, names)
+    overview = None
+    if floor_preview and history:
+        from floor_preview import FloorPreview
+        overview = FloorPreview(run, run_path, history, names, emit)
+        check_cancelled()
+    plan = run_journal.load(review.OUTPUT, run)
     sessions = plan.sessions(advisor / "frames")
     if sessions_override is not None:
         supplied = {f.name: f for f in sessions_override}
@@ -110,6 +137,8 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     def model():
         nonlocal backend
         if backend is None:
+            if overview:
+                overview.flush()
             progress("正在用房间存档核实操作和结算局面…")
             backend = review.SpireNetBackend(mod, advisor / "models")
         return _prepare_model(backend, character)
@@ -117,8 +146,12 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     import combat_steps
     errors = []
     combat_log = plan.filter_combat(combat_steps.load_ledger(run, errors))
-    ledger, grouped = journal_timeline.prepare(plan, run, recording, sessions, check=check_cancelled,
-                                               replay=replay, model=model, combat_log=combat_log)
+    ledger, grouped = journal_timeline.prepare(
+        plan, run, recording, sessions, check=check_cancelled, replay=replay, model=model, combat_log=combat_log,
+        on_frame=overview.observe(plan) if overview else None)
+    if overview:
+        overview.flush()
+        overview = None
     reward_log = ledger.labels(names)
     vocab = recording.vocab()
     logs = review.picked_actions(advisor, sessions)
@@ -126,13 +159,14 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     rows = {}
     groups = {}
     route_picks = {}
+    preview_menus = {} if floor_preview and replay is not None else None
     progress("正在读取录制画面和决策日志…")
     for folder in sessions:
         entries = grouped[folder.name]
         files = {entry[1]: entry for entry in entries}
         floors = defaultdict(list)
         for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors, ledger=ledger,
-                                         ledger_vocab=vocab, route_picks=route_picks):
+                                         ledger_vocab=vocab, route_picks=route_picks, preview_menus=preview_menus):
             check_cancelled()
             rows[row["id"]] = row
             floors[row["floor"]].append(files[row["serial"]])
@@ -155,6 +189,8 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
         result = review.assemble_report(run, run_path, history, sessions, decisions, errors, reward_log,
                                         finished_sources=None if complete else finished_sources, combat_log=combat_log,
                                         journal=plan)
+        if not complete and preview_menus and not replay.client.failed:
+            _preview_choices(result["points"], rows, preview_menus, finished_sources)
         if complete and replay is not None:
             if not replay.client.failed:
                 result["room_replay_revision"] = room_replay.REVISION

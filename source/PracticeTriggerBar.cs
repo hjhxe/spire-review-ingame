@@ -81,6 +81,7 @@ internal sealed class PracticeTriggerBar
 
     public void Hide()
     {
+        _runPath = "";
         _root.Visible = false;
     }
 

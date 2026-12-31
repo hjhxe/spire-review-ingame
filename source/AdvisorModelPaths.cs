@@ -14,10 +14,12 @@ internal static class AdvisorModelPaths
     // different working directories and may see an edited config before restart.
     private static string? _liveDirs;
     private static string? _game;
+    internal static string[] LiveDirectories { get; private set; } = Array.Empty<string>();
 
     internal static string[] Capture(string mod, string configured)
     {
         var paths = Candidates(mod, configured);
+        LiveDirectories = paths;
         _liveDirs = System.Text.Json.JsonSerializer.Serialize(paths);
         if (string.Equals(Path.GetFileName(mod), "SpireAdvisor", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(Directory.GetParent(mod)?.Name, "mods", StringComparison.OrdinalIgnoreCase))

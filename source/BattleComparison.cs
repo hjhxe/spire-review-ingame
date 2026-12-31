@@ -41,7 +41,7 @@ internal sealed partial class ReviewView
         if (Valid(Result(0)) || _combatPanel.Running(_run, _floor, 0)) return;
         if (!_errorsAB.ContainsKey((_run!, _floor, 0))) return;
         Pick(line, "重试分歧", () => RequestLab(0),
-            disabled: _combatPanel.ManualBusy, tip: "从每个实战回合初出发，独立模拟一回合");
+            disabled: _combatPanel.ManualBusy || ViewingOtherRun || _browseRead != null, tip: "从每个实战回合初出发，独立模拟一回合");
     }
 
     private void StartTakeover()
@@ -105,9 +105,11 @@ internal sealed partial class ReviewView
             return error == CombatReviewPanel.Stopped ? error : "计算失败，请重试";
         if (_combatPanel.Running(_run, _floor, start)) return "正在计算…";
         if (_combatPanel.Waiting(_run, _floor, start)) return WaitingForBattle;
+        if (_browsePath == _run) return "正在读取已有结果…";
+        if (ViewingOtherRun) return "请先改为分析这局";
+        if (InventoryError(_run).Length > 0) return "无法读取战斗录制";
+        if (RecordedFor(_run) is { } recorded && !recorded.ContainsKey(_floor)) return "缺少录制数据，无法计算";
         if (_queueRun != _run) return "";
-        if (_scanError.Length > 0) return "无法读取战斗录制";
-        if (_recorded != null && !_recorded.ContainsKey(_floor)) return "缺少录制数据，无法计算";
         if (start == 0 ? !DecisionFloors.Contains(_floor) : start != 1 || !_jobs.Contains(_floor))
             return "";
         return _paused ? "分析已暂停" : WaitingForBattle;
@@ -209,7 +211,7 @@ internal sealed partial class ReviewView
             if (progress.Length > 0) TextCell(continuous, progress, 14, Muted, wrap: true);
             if (!_combatPanel.Running(_run, _floor, _startChoice) && !_combatPanel.Waiting(_run, _floor, _startChoice))
                 Pick(controls, progress == WaitingForBattle ? "优先计算" : "开始重打", StartTakeover,
-                    disabled: _combatPanel.ManualBusy, padding: 3,
+                    disabled: _combatPanel.ManualBusy || ViewingOtherRun || _browseRead != null, padding: 3,
                     tip: $"从第 {_startChoice} 回合初托管至战斗结束，优先使用已有结果");
             return;
         }

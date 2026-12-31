@@ -74,6 +74,7 @@ internal sealed partial class ReviewView
         _radar.DrawArc(center, radius, 0, Mathf.Tau, 160, new Color(Ink, .47f), 1, true);
         for (int i = 0; i < 3; i++)
             _radar.DrawLine(center, ring.Point(i, 100), new Color(Ink, .23f), .95f * scale, true);
+        if (_report == null) return;
 
         Vector2? Vertex(int axis, double? score) => score is double s ? ring.Point(axis, s) : null;
         var luck = Vertex(2, _luck?.Score);

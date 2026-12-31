@@ -25,6 +25,8 @@ def parse_command():
     ))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--run", type=Path)
+    parser.add_argument("--run-limit", type=int, choices=(0, 20, 50), default=0,
+                        help="List the newest completed runs before sidebar filters (0 = all)")
     parser.add_argument("--floor", type=int, default=0)
     parser.add_argument("--from-turn", type=int, default=1)
     parser.add_argument("--max-turns", type=int, default=0)
@@ -48,6 +50,7 @@ def parse_command():
     parser.add_argument("--practice-history", action="store_true")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--progressive", action="store_true")
+    parser.add_argument("--floor-preview", action="store_true")
     parser.add_argument("--preview", type=Path)
     parser.add_argument("--priority", type=Path)
     parser.add_argument("--refresh", action="store_true")
@@ -90,7 +93,7 @@ def _old_custom_report(run, saved):
     return run.get("is_custom_game") is True and saved is not None and saved.get("is_custom_game") is not True
 
 
-def run_list():
+def run_list(run_limit=0):
     index = recordings.Index(review.OUTPUT)
     runs = []
     characters = dict(review.CHARACTERS)
@@ -130,6 +133,10 @@ def run_list():
                 "replay_available": available,
                 "unsupported_reason": unsupported or ("" if captured else recordings.UNKNOWN),
             })
+            # Count only listed runs so a broken file never displaces a
+            # completed run. Stop before inspecting any older reports.
+            if run_limit and len(runs) >= run_limit:
+                break
         except (OSError, ValueError, TypeError, RecursionError):
             continue
     return {"runs": runs, "characters": characters, "recording": review.review_ready(review.search_game()),
@@ -230,9 +237,12 @@ def analyze_run(args, progress):
                           desktop=getattr(args, "desktop_replay", False))
         else:
             # Keep the saved result visible throughout an explicit refresh.
+            options = {}
+            if not legacy and previous is None and getattr(args, "floor_preview", False):
+                options["floor_preview"] = True
             data = analyze(args.run, review.search_game(), emit if previous is None else lambda _: None,
                            priority, progress, desktop=getattr(args, "desktop_replay", False),
-                           check_cancelled=check_cancelled)
+                           check_cancelled=check_cancelled, **options)
     elif legacy:
         from progressive import analyze
         data = analyze(args.run, review.search_game(), lambda _: None, lambda: (0, ""), progress,
@@ -964,7 +974,7 @@ def main(parser, args):
             timeout_sec=min(args.timeout, 5.0),
         )
     else:
-        data = run_list()
+        data = run_list(args.run_limit)
     review.write_json(args.output, data, compact=True)
 
 

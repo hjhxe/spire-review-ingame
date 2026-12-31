@@ -34,7 +34,8 @@ class Results:
             return {}
         return records
 
-    def lookup(self, session, serial, frame, peek, checkpoint):
+    def recorded(self, session, serial, frame, peek):
+        """The reply to this exact recorded frame. Does not authorize model reuse."""
         if session not in self.sessions:
             self.sessions[session] = self._read(session)
         entry = self.sessions[session].get(serial)
@@ -45,14 +46,23 @@ class Results:
             return None
         actions = result.get("actions")
         if (result.get("ok") is not True or result.get("id") != serial or result.get("character_mismatch")
-                or not _prob(result.get("pwin")) or result.get("model_file") != checkpoint.name
+                or not _prob(result.get("pwin"))
                 or (result.get("hp_pred") is not None and not _prob(result["hp_pred"]))
-                or result.get("model") != checkpoint.stem or result.get("n_actions") != frame.n_actions
+                or result.get("n_actions") != frame.n_actions
                 or not isinstance(actions, list) or len(actions) != frame.n_actions
                 or not all(isinstance(a, dict) and type(a.get("row")) is int and _prob(a.get("prob"))
                            and type(a.get("banned")) is bool for a in actions)
                 or {a["row"] for a in actions} != set(range(frame.n_actions))
                 or entry.get("sha") != hashlib.sha256(frame.payload).hexdigest().upper()):
+            return None
+        return entry
+
+    def lookup(self, session, serial, frame, peek, checkpoint):
+        entry = self.recorded(session, serial, frame, peek)
+        if not entry:
+            return None
+        result = entry["result"]
+        if result.get("model_file") != checkpoint.name or result.get("model") != checkpoint.stem:
             return None
         try:
             if entry.get("weights") != weight_hash(checkpoint).upper():

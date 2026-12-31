@@ -12,9 +12,9 @@ internal sealed partial class ReviewView
     private Control _radar = null!;
     private RatingAxis _decisionAxis = null!, _combatAxis = null!, _luckAxis = null!;
     private Label _playerKey = null!, _aiKey = null!;
-    private Label _decisionStatus = null!, _battleStatus = null!;
+    private Label _analysisStatus = null!, _scoreStatus = null!;
     private RunRating? _decisions, _aiDecisions, _combat, _luck;
-    private bool _ratingBusy;
+    private RatingState _ratingState;
 
     private static string RatingNumber(double? score) =>
         score?.ToString("0.0", CultureInfo.InvariantCulture) ?? "—";
@@ -57,12 +57,16 @@ internal sealed partial class ReviewView
         progress.AnchorRight = 1;
         progress.GrowHorizontal = Control.GrowDirection.Begin;
         progress.MouseFilter = Control.MouseFilterEnum.Ignore;
-        _decisionStatus = Label("", 13, Mark, wrap: true);
-        _battleStatus = Label("", 13, Mark, wrap: true);
-        foreach (var status in new[] { _decisionStatus, _battleStatus })
+        _analysisStatus = Label("", 15, Colors.White);
+        _analysisStatus.AddThemeFontOverride("font", new FontVariation { BaseFont = _font, VariationEmbolden = .45f });
+        _scoreStatus = Label("评分尚未确定", 13, new Color("ff7676"));
+        foreach (var status in new[] { _analysisStatus, _scoreStatus })
         {
+            status.Visible = false;
             status.MouseFilter = Control.MouseFilterEnum.Pass;
-            status.HorizontalAlignment = HorizontalAlignment.Right;
+            status.HorizontalAlignment = HorizontalAlignment.Center;
+            status.ClipText = false;
+            status.TextOverrunBehavior = TextServer.OverrunBehavior.NoTrimming;
             progress.AddChild(status);
         }
         _radar.Resized += () =>
@@ -73,8 +77,8 @@ internal sealed partial class ReviewView
             progress.OffsetTop = Px(10);
             // Keep progress close to the analysis text above the tabs on wide screens.
             int statusSize = Math.Min(Px(13), _backgroundStatus.GetThemeFontSize("font_size") + 1);
-            _decisionStatus.AddThemeFontSizeOverride("font_size", statusSize);
-            _battleStatus.AddThemeFontSizeOverride("font_size", statusSize);
+            _analysisStatus.AddThemeFontSizeOverride("font_size", statusSize + 2);
+            _scoreStatus.AddThemeFontSizeOverride("font_size", statusSize);
             LayoutRating();
         };
 
@@ -98,21 +102,59 @@ internal sealed partial class ReviewView
 
     private void TickRating()
     {
-        if (_tab != Tab.Rating || !_overlay.Visible || _report == null || _reviewedRun == null) return;
-        if (_dirty || _ratingBusy != (_reportTask != null))
+        if (_tab != Tab.Rating || !_overlay.Visible || !_ratingView.Visible || _reviewedRun is not { } path) return;
+        if (_dirty || _ratingState != RatingStateFor(path))
             RenderRating();
+    }
+
+    private enum RatingState { Final, Unfinished, Analyzing }
+
+    // An interrupted preview may remain visible. A completed report can lack a
+    // timestamp if saving failed, in which case only that exact instance counts.
+    private bool HasCompletedReport(string path) =>
+        _report is { } report && (report.SavedAt.Length > 0 ||
+            (_saved.TryGetValue(path, out var saved) && ReferenceEquals(saved, report)));
+
+    private RatingState RatingStateFor(string path)
+    {
+        bool pending = _combat is { Pending: > 0 } || _luck is { Pending: > 0 };
+        bool analyzing = _analysisRun?.Path == path && _reportTask is { IsCompleted: false } && _pendingAnalysis == null;
+        bool replaying = pending && _queueRun == path && !_paused &&
+            (_scan is { IsCompleted: false } || _combatPanel.Running(path));
+        if (analyzing || replaying) return RatingState.Analyzing;
+
+        return !HasCompletedReport(path) || pending || _pendingAnalysis?.Path == path
+            ? RatingState.Unfinished : RatingState.Final;
+    }
+
+    private void ShowRatingStatus(string path)
+    {
+        _ratingState = RatingStateFor(path);
+        _analysisStatus.Visible = _scoreStatus.Visible = _ratingState != RatingState.Final;
+        if (_ratingState == RatingState.Final) return;
+        bool active = _ratingState == RatingState.Analyzing;
+        _analysisStatus.Text = active ? "本局正在分析" : "本局尚未分析完成";
+        _analysisStatus.AddThemeColorOverride("font_color", active ? PlayerGold : Colors.White);
+        _analysisStatus.TooltipText = _scoreStatus.TooltipText =
+            _combat is { Pending: > 0 } || _luck is { Pending: > 0 }
+                ? $"等待 {_combat?.Pending} 场战斗结果，涉及 {_luck?.Pending} 个运气节点。" : "";
     }
 
     private void RenderRating()
     {
         _dirty = false;
-        _ratingBusy = _reportTask != null;
         _decisions = _aiDecisions = _combat = _luck = null;
-        if (_report == null || _reviewedRun is not { } path) return;
-        bool current = _analysisRun?.Path == path;
-        bool preview = current && !_deepAnalysis && _report.SavedAt.Length == 0;
+        if (_reviewedRun is not { } path) return;
+        if (_report == null)
+        {
+            foreach (var axis in new[] { _decisionAxis, _combatAxis, _luckAxis })
+                axis.Show(null, null, "", "");
+            ShowAchievements(path, RunAchievements.None);
+            ShowRatingStatus(path);
+            LayoutRating();
+            return;
+        }
         _decisions = RunRating.Decisions(_report);
-        string decisionState = preview ? "正在分析本局" : "";
         _aiDecisions = RunRating.Decisions(_report, aiFirst: true);
         _combat = RunRating.Combat(Battles(_report), Lookup);
         _luck = RunRating.Luck(_report, Lookup);
@@ -128,32 +170,20 @@ internal sealed partial class ReviewView
                     (p.Count == 0 ? "—" : p.Points.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture))));
         _luckAxis.Show(_luck.Score, _luck.Score, luckHint, luckHint);
 
-        if (decisionState.Length > 0 && _decisions.Count > 0)
-            decisionState = "决策暂计\n" + decisionState;
-        _decisionStatus.Text = _decisionStatus.TooltipText = decisionState;
-        _decisionStatus.Visible = decisionState.Length > 0;
-
-        string pending = (_combat.Pending > 0, _luck.Pending > 0) switch
-        {
-            (true, true) => "战斗与运气", (true, false) => "战斗", (false, true) => "运气", _ => ""
-        };
-        string state = pending.Length == 0 ? "" :
-            pending + (_combat.Count + _luck.Count > 0 ? "暂计" : "待分析");
-        _battleStatus.Text = state.Length > 0 && _paused ? state + "\nAI 托管已暂停" : state;
-        _battleStatus.Visible = state.Length > 0;
-        _battleStatus.TooltipText = $"等待 {_combat.Pending} 场战斗结果，涉及 {_luck.Pending} 个运气节点。";
-        var earned = preview ? RunAchievements.None : RunRating.Earned(_report, _decisions, _aiDecisions, _combat, _luck);
+        ShowRatingStatus(path);
+        var earned = HasCompletedReport(path)
+            ? RunRating.Earned(_report, _decisions, _aiDecisions, _combat, _luck)
+            : RunAchievements.None;
         ShowAchievements(path, earned);
         LayoutRating();
 
         (JsonElement, string?) Lookup(int floor)
         {
             var key = (path, floor, 1);
-            if (_queueRun != path) return default;
             if (_errorsAB.ContainsKey(key)) return (default, "重放未核实");
             if (_resultsAB.TryGetValue(key, out var result)) return (result, null);
-            if (_scanError.Length > 0) return (default, "无法读取战斗录制");
-            if (_recorded != null && !_recorded.ContainsKey(floor)) return (default, "缺少战斗录制");
+            if (InventoryError(path).Length > 0) return (default, "无法读取战斗录制");
+            if (RecordedFor(path) is { } recorded && !recorded.ContainsKey(floor)) return (default, "缺少战斗录制");
             return default;
         }
     }
