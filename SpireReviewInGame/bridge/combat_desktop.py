@@ -1,7 +1,6 @@
 """Desktop-isolated combat replay worker using Explorer COM + ReplayPipe (avoids Steam Overlay injection)."""
 from __future__ import annotations
 
-import base64
 from contextlib import suppress
 import ctypes
 import json
@@ -19,24 +18,6 @@ from replay_pipe import ReplayPipe
 
 
 STEP_TIMEOUT = 120
-
-
-def _pick_best_action(infer_res: dict) -> int:
-    if "action" in infer_res and infer_res["action"] is not None:
-        return int(infer_res["action"])
-    if "chosen" in infer_res and infer_res["chosen"] is not None:
-        return int(infer_res["chosen"])
-    for item in infer_res.get("actions") or ():
-        if not item.get("banned") and item.get("row") is not None:
-            return int(item["row"])
-    return 0
-
-
-def _action_prob(infer_res: dict, row: int) -> float:
-    for item in infer_res.get("actions") or ():
-        if item.get("row") == row:
-            return float(item.get("prob") or 0.0)
-    return 0.0
 
 
 class DesktopCombatReplayClient:
@@ -91,6 +72,7 @@ class DesktopCombatReplayClient:
         disabled_melted: list[dict] | None = None,
         flags: int = 134216475,
         capture_frames: bool = False,
+        aiow_config: dict | None = None,
     ) -> tuple[dict, float]:
         self.start()
         assert self.pipe is not None
@@ -104,13 +86,15 @@ class DesktopCombatReplayClient:
             "flags": flags,
             "captureFrames": bool(capture_frames),
         }
+        if aiow_config is not None:
+            req.update(aiow=aiow_config, captureFrames=True)
         t0 = time.perf_counter()
         self.pipe.send({"cmd": "baseline", "req": req}, STEP_TIMEOUT)
         msg = self.pipe.receive(STEP_TIMEOUT)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if not isinstance(msg, dict) or msg.get("event") == "error":
             raise RuntimeError(str((msg or {}).get("error") or "桌面战斗基线重放失败"))
-        return msg["data"], dt_ms
+        return combat_replay.check_baseline_reply(msg["data"], aiow_config), dt_ms
 
     def run_takeover(
         self,
@@ -129,6 +113,7 @@ class DesktopCombatReplayClient:
         player_frames=None,
         on_heartbeat=None,
         check_cancelled=None,
+        aiow_config: dict | None = None,
     ) -> tuple[dict, float]:
         self.start()
         assert self.pipe is not None
@@ -144,9 +129,10 @@ class DesktopCombatReplayClient:
             "disabledMelted": disabled_melted or [],
             "flags": flags,
         }
+        if aiow_config is not None:
+            req["aiow"] = aiow_config
         game_id = f"combat-takeover-{uuid.uuid4().hex[:12]}"
-        inherited_prev = combat_replay.install_context(engine, game_id, initial_context)
-        req_seq = 0
+        inherited_prev = combat_replay.install_context(engine, game_id, initial_context) if aiow_config is None else None
         observations = []
         t0 = time.perf_counter()
         self.pipe.send({"cmd": "takeover", "req": req}, STEP_TIMEOUT)
@@ -161,37 +147,26 @@ class DesktopCombatReplayClient:
                         on_heartbeat(msg.get("data") or {})
                     continue
                 if event == "decision":
-                    if check_cancelled is not None:
-                        try:
+                    try:
+                        if check_cancelled is not None:
                             check_cancelled()
-                        except BaseException:
-                            with suppress(OSError):
-                                self.pipe.send({"cancel": True}, SHUTDOWN_TIMEOUT)
-                                self.pipe.receive(SHUTDOWN_TIMEOUT)
-                            raise
-                    dec = msg["data"]
-                    raw = base64.b64decode(dec["frame"])
-                    prev_action = inherited_prev if req_seq == 0 else int(dec.get("prevAction", -1))
-                    req_seq += 1
-                    res = engine.infer(
-                        req_id=req_seq,
-                        game=game_id,
-                        frame_bytes=raw,
-                        prev_action=prev_action,
-                        peek=False,
-                    )
-                    chosen = _pick_best_action(res)
-                    observations.append((dec["step"], dec["turn"], chosen, raw, res.get("actions"), res.get("pwin")))
-                    pwin = float(res.get("pwin") or 0.0)
-                    prob = _action_prob(res, chosen)
-                    self.pipe.send({"action": chosen, "pwin": pwin, "prob": prob}, STEP_TIMEOUT)
+                        reply = combat_replay.takeover_decision(
+                            msg["data"], engine, game_id, inherited_prev, observations, aiow_config)
+                    except BaseException:
+                        with suppress(OSError):
+                            self.pipe.send({"cancel": True}, SHUTDOWN_TIMEOUT)
+                            self.pipe.receive(SHUTDOWN_TIMEOUT)
+                        raise
+                    self.pipe.send(reply, STEP_TIMEOUT)
                     continue
                 if event == "done":
                     dt_ms = (time.perf_counter() - t0) * 1000.0
-                    return combat_replay.attach_model_steps(msg["data"], observations, engine, player_frames), dt_ms
+                    return combat_replay.attach_model_steps(
+                        msg["data"], observations, engine, player_frames, aiow_config), dt_ms
                 raise RuntimeError(str(msg.get("error") or f"未知战斗重放事件：{event}"))
         finally:
-            combat_replay.cleanup_context(engine, game_id)
+            if aiow_config is None:
+                combat_replay.cleanup_context(engine, game_id)
 
     def close(self):
         job, self.job = self.job, None

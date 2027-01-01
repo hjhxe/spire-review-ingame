@@ -61,10 +61,18 @@ def merge_deep(previous, point, origin, choices):
 
 
 def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, sessions_override=None, replay_dir=None,
-            desktop=False, check_cancelled=lambda: None, floor_preview=False):
+            desktop=False, check_cancelled=lambda: None, floor_preview=False, aiow_engine=None):
     check_cancelled()
     run = review.read_json(run_path)
-    replay = room_replay.RoomReplay(run, replay_dir, desktop) if room_replay.available(run, replay_dir) else None
+    if aiow_engine is not None:
+        import aiow_rooms
+        if not room_replay.available(run, replay_dir):
+            raise RuntimeError("AIow 报告需要本局的进房存档和房间重放程序。")
+        replay = aiow_rooms.RoomReplay(run, replay_dir, desktop)
+        # The normal floor preview contains live Advisor estimates.
+        floor_preview = False
+    else:
+        replay = room_replay.RoomReplay(run, replay_dir, desktop) if room_replay.available(run, replay_dir) else None
     if replay is not None:
         replay.check_cancelled = check_cancelled
     # Set before importing the model runtime. Only this analysis process and
@@ -74,7 +82,8 @@ def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, ses
         if blocktime in (None, "0"):
             os.environ["KMP_BLOCKTIME"] = "1"
         return _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override,
-                        replay, replay_dir, desktop, floor_preview, check_cancelled)
+                        replay, replay_dir, desktop, floor_preview, check_cancelled,
+                        **({"aiow_engine": aiow_engine} if aiow_engine is not None else {}))
     finally:
         if blocktime is None:
             os.environ.pop("KMP_BLOCKTIME", None)
@@ -85,7 +94,8 @@ def analyze(run_path, mod, emit, priority, progress, advisor=review.ADVISOR, ses
 
 
 def _prepare_model(backend, character):
-    backend.prepare(character)
+    if getattr(backend, "native_predictions", False) is not True:
+        backend.prepare(character)
     return backend
 
 
@@ -112,7 +122,7 @@ def _preview_choices(points, rows, menus, finished):
 
 
 def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_override,
-             replay, replay_dir, desktop, floor_preview, check_cancelled):
+             replay, replay_dir, desktop, floor_preview, check_cancelled, aiow_engine=None):
     check_cancelled()
     progress("正在按实际存读档核对本局操作…")
     if mod is None:
@@ -133,6 +143,9 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     character = review.char_key((run.get("players") or [{}])[0].get("character"))
     recording = review.RecordingBackend(mod)
     backend = None
+    if aiow_engine is not None:
+        from aiow_rooms import RoomModel
+        backend = RoomModel(mod, aiow_engine)
 
     def model():
         nonlocal backend
@@ -166,7 +179,8 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
         files = {entry[1]: entry for entry in entries}
         floors = defaultdict(list)
         for row, _ in review.scan_frames(folder, entries, recording, logs, character, errors, ledger=ledger,
-                                         ledger_vocab=vocab, route_picks=route_picks, preview_menus=preview_menus):
+                                         ledger_vocab=vocab, route_picks=route_picks, preview_menus=preview_menus,
+                                         recorded_estimates=aiow_engine is None):
             check_cancelled()
             rows[row["id"]] = row
             floors[row["floor"]].append(files[row["serial"]])
@@ -179,7 +193,12 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
 
     def report(complete=False):
         decisions = journal_timeline.timeline(plan, rows.values(), names)
-        if complete:
+        if complete and aiow_engine is not None:
+            import aiow_report_combat
+            decisions = aiow_report_combat.complete(
+                run_path, decisions, errors, mod, progress, check=check_cancelled, ledger=combat_log,
+                journal=plan, desktop=desktop, engine=aiow_engine, entries_by_folder=grouped)
+        elif complete:
             decisions = combat_steps.complete(run, decisions, errors, mod, advisor, sessions, character, progress,
                                                backend=backend, desktop=desktop, replay_dir=replay_dir,
                                                check=check_cancelled, ledger=combat_log, journal=plan,
@@ -205,13 +224,13 @@ def _analyze(run, run_path, mod, emit, priority, progress, advisor, sessions_ove
     check_cancelled()
     if not groups:
         return report(complete=True)
-    progress("已显示录制中的估值，正在启动模型…")
+    progress("正在用 AIow 重放房间并比较备选…" if aiow_engine else "已显示录制中的估值，正在启动模型…")
     import floor_parallel
     choices = os.environ.get("SPIRE_REVIEW_PRIORITY") == "choices"
     if choices:
         groups = floor_parallel.choices_first(groups, rows)
     previews = _Previews(lambda: emit(report()), priority)
-    workers = floor_parallel.worker_count(len(groups))
+    workers = 1 if aiow_engine is not None else floor_parallel.worker_count(len(groups))
     if workers > 1:
         floor_parallel.distribute(
             workers, groups, rows, finished_sources, errors,

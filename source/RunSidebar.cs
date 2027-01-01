@@ -23,7 +23,7 @@ internal sealed partial class ReviewView
     private int _pageStart, _pageSize = 1;
     private static int ActiveProfileNumber =>
         SaveManager.Instance is { IsProfileInitialized: true } game ? game.CurrentProfileId : 0;
-    private bool RunMenuOpen => _profileMenu.GetPopup().Visible || _roleMenu.GetPopup().Visible ||
+    private bool RunMenuOpen => _reportMenu.GetPopup().Visible || _profileMenu.GetPopup().Visible || _roleMenu.GetPopup().Visible ||
         _outcomeMenu.GetPopup().Visible || _runLimitMenu.GetPopup().Visible;
 
     private (Button Refresh, ScrollContainer List) MountRunList(VBoxContainer left)

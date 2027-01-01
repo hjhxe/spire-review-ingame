@@ -173,7 +173,8 @@ internal sealed class ReviewWorker : IDisposable
         index.LoadedLimit = limit;
         return index;
     });
-    public Task<Report> Analyze(string path, bool refresh, string? deepSource = null)
+    public Task<Report> Analyze(string path, bool refresh, string? deepSource = null, bool aiow = false,
+        string? expectedModel = null)
     {
         if (_activeAnalysis is { IsCompleted: false })
             throw new InvalidOperationException("上一局仍在分析。");
@@ -182,20 +183,21 @@ internal sealed class ReviewWorker : IDisposable
         var token = _analysisCancellation.Token;
         Interlocked.Exchange(ref _preview, null);
         // Toggling acceleration while browsing never changes an active job.
-        var workers = ParallelFloors && deepSource == null ? 2 : 1;
-        return _activeAnalysis = Task.Run(() => Run<Report>("analyze", path, refresh, token, deepSource, workers));
+        var workers = ParallelFloors && deepSource == null && !aiow ? 2 : 1;
+        return _activeAnalysis = Task.Run(() => Run<Report>("analyze", path, refresh, token, deepSource, workers, aiow: aiow, expectedModel: expectedModel));
     }
 
     public void CancelAnalysis() => _analysisCancellation?.Cancel();
 
-    public static async Task<Report?> ReadSaved(string run, int format, int revision, string bucket = "battle-inventory")
+    public static async Task<Report?> ReadSaved(string run, int format, int revision, string bucket = "battle-inventory", bool aiow = false)
     {
         // The list supplies a storage key, never an arbitrary filesystem path.
+        if (aiow != (bucket == RunChoice.AiowBucket)) return null;
         string? folder = bucket switch
         {
             "original" when format is 12 or 13 or 17 => "",
             "legacy-0143" when format == 22 => bucket,
-            "journal-0150/24" when format == 24 => bucket,
+            RunChoice.AiowBucket or "journal-0150/24" when format == 24 => bucket,
             "journal-0150" when format == 23 => bucket,
             "battle-inventory" => bucket,
             _ => null
@@ -211,11 +213,18 @@ internal sealed class ReviewWorker : IDisposable
                 System.Environment.SpecialFolder.LocalApplicationData), "SpireReview", "reports", folder, hash + ".json");
             var report = await ReadPreview(path, CancellationToken.None).ConfigureAwait(false);
             if (report is null || report.FloorPreview || format <= 0 || report.CacheFormat != format ||
-                (revision > 0 && report.ReplayRevision != revision) || string.IsNullOrEmpty(report.SavedAt) ||
+                string.IsNullOrEmpty(report.SavedAt) ||
                 report.Points is null || report.Decisions is null ||
-                report.Model is null || report.Warnings is null ||
+                report.Model is null || report.Warnings is null || !report.MatchesEngine(aiow, hash) ||
                 !report.Decisions.Any(row => row.Pwin.HasValue && !string.IsNullOrEmpty(row.Model) && row.Model != "Advisor 对局日志"))
                 return null;
+            if (revision > 0 && report.ReplayRevision != revision)
+            {
+                if (format != 24) return null;
+                // Keep the old chart and estimates, but never attach current
+                // battle results to an older replay implementation.
+                report.OldReplay = true;
+            }
             report.FromCache = true;
             return report;
         }
@@ -235,7 +244,8 @@ internal sealed class ReviewWorker : IDisposable
     }
 
     private async Task<T> Run<T>(string command, string? run, bool refresh = false,
-        CancellationToken cancellation = default, string? deepSource = null, int workers = 1, int runLimit = 0)
+        CancellationToken cancellation = default, string? deepSource = null, int workers = 1, int runLimit = 0, bool aiow = false,
+        string? expectedModel = null)
     {
         // Listing can run alongside an analysis. Only the latter owns Progress.
         if (run is not null) Progress = "正在读取录制…";
@@ -287,6 +297,11 @@ internal sealed class ReviewWorker : IDisposable
                 start.ArgumentList.Add(priority);
                 start.ArgumentList.Add("--cancel");
                 start.ArgumentList.Add(cancel);
+                if (aiow)
+                {
+                    start.ArgumentList.Add("--engine");
+                    start.ArgumentList.Add("aiow");
+                }
                 if (refresh)
                     start.ArgumentList.Add("--refresh");
                 if (!string.IsNullOrEmpty(deepSource))
@@ -299,7 +314,7 @@ internal sealed class ReviewWorker : IDisposable
             start.Environment["PYTHONIOENCODING"] = "utf-8";
             AdvisorModelPaths.Apply(start);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(60));
+            deadline.CancelAfter(aiow ? TimeSpan.FromMinutes(30) : TimeSpan.FromSeconds(60));
             using var process = new Process { StartInfo = start };
             process.OutputDataReceived += (_, args) =>
             {
@@ -330,7 +345,8 @@ internal sealed class ReviewWorker : IDisposable
                         if (timestamp == lastPreview || !File.Exists(preview))
                             continue;
                         var partial = await ReadPreview(preview, deadline.Token).ConfigureAwait(false);
-                        if (partial is null)
+                        if (partial is null || !partial.MatchesEngine(aiow, preview: true) ||
+                            (expectedModel != null && expectedModel != partial.ReportModelHash))
                             continue;
                         lastPreview = timestamp;
                         Interlocked.Exchange(ref _preview, partial);
@@ -339,7 +355,7 @@ internal sealed class ReviewWorker : IDisposable
                         {
                             displayedPreview = true;
                             if (!stopping)
-                                deadline.CancelAfter(TimeSpan.FromMinutes(15));
+                                deadline.CancelAfter(TimeSpan.FromMinutes(aiow ? 30 : 15));
                         }
                     }
                 }
@@ -354,7 +370,7 @@ internal sealed class ReviewWorker : IDisposable
                     catch (InvalidOperationException) when (process.HasExited) { }
                     await process.WaitForExitAsync().ConfigureAwait(false);
                 }
-                throw new InvalidOperationException(displayedPreview
+                throw new InvalidOperationException(displayedPreview || aiow
                     ? $"复盘计算已停止或超时。最后进度：{Progress}"
                     : $"60 秒内未收到录制结果。最后进度：{Progress}");
             }
@@ -370,6 +386,9 @@ internal sealed class ReviewWorker : IDisposable
                 FileShare.ReadWrite | FileShare.Delete, bufferSize: 16384, useAsync: true);
             var result = await JsonSerializer.DeserializeAsync<T>(stream, Options).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("复盘数据为空。");
+            if (result is Report report && (!report.MatchesEngine(aiow) ||
+                (expectedModel != null && expectedModel != report.ReportModelHash)))
+                throw new InvalidOperationException("复盘结果与所选报告不匹配。");
             status = "ok";
             return result;
         }
@@ -718,6 +737,7 @@ internal sealed partial class ReviewView : IDisposable
             Parallel = File.Exists(ParallelBattlePath)
         };
         MountQueue(header);
+        MountReportMenu(header);
         MountLab(main, tabs, chartArea, information, sidebar, reportArea);
         MountRating(main);
         // Keep the practice controls outside the battle panel, which is rebuilt on every selection.
@@ -1088,9 +1108,10 @@ internal sealed partial class ReviewView : IDisposable
         {
             _backgroundStatus.Visible = true;
             _backgroundStatus.Text = _pendingAnalysis is { } next
-                ? $"正在停止：{active.Date} {active.Title}；随后分析：{next.Date} {next.Title}"
-                : $"正在分析：{active.Date} {active.Title} · " +
-                  (_reportTask != null ? _worker.Progress : _paused ? "战斗已暂停" : "战斗复盘");
+                ? $"正在停止：{active.Date} {active.Title} · {active.ReportName}，随后分析：{next.Date} {next.Title} · {next.ReportName}"
+                : $"正在分析：{active.Date} {active.Title} · {active.ReportName} · " +
+                  (_reportTask != null ? _worker.Progress : _paused ? "战斗已暂停" : "战斗复盘") +
+                  (_queuedReport is { } queued ? $" · 随后生成 {queued.ReportName}" : "");
         }
     }
 
@@ -1107,9 +1128,14 @@ internal sealed partial class ReviewView : IDisposable
         Refresh();
     }
 
+    // A listing may have started before the report was saved. Keep only the
+    // new slot identities until that one listing has been consumed.
+    private readonly List<(string Path, bool Aiow)> _savedDuringListing = new();
+
     private void Refresh()
     {
         if (_listTask is not null) return;
+        _savedDuringListing.Clear();
         _listTask = _worker.GetRuns(_filters.RunLimit);
         _runCount.Text = "读取中";
         if (_index.Runs.Count == 0)
@@ -1125,11 +1151,29 @@ internal sealed partial class ReviewView : IDisposable
         ChangeFilters();
     }
 
-    private RunChoice? SelectedRun => _selectedRun >= 0 && _selectedRun < _visibleRuns.Count
+    private RunChoice? SelectedRecording => _selectedRun >= 0 && _selectedRun < _visibleRuns.Count
         ? _visibleRuns[_selectedRun] : null;
+
+    private RunChoice? SelectedRun
+    {
+        get
+        {
+            if (SelectedRecording is not { } run || !run.SupportsAiow) return SelectedRecording;
+            if (RunChoice.FilePath(_reviewedRun) == run.Path) return run.ForReport(_useAiow);
+            // Prefer an existing report if only AIow has been generated.
+            return run.SavedFormat == 0 && !_saved.ContainsKey(run.Key) &&
+                (run.AiowSavedFormat == 24 || _saved.ContainsKey(run.ForReport(true).Key)) ? run.ForReport(true) : run;
+        }
+    }
+    private void ChooseReport(bool aiow)
+    {
+        if (SelectedRecording is not { SupportsAiow: true } run || run.Path != RunChoice.FilePath(_reviewedRun)) return;
+        if (aiow != _useAiow) Browse(run.ForReport(aiow));
+    }
+
     // Only the curve tab can consume this temporary view. Battle scheduling,
     // practice, ratings and completed-report caching still require a real report.
-    private Report? FloorOverview => _report is null && _analysisRun is { } run && run.Path == _reviewedRun &&
+    private Report? FloorOverview => _report is null && _analysisRun is { } run && run.Key == _reviewedRun &&
         _analysisPreview is { FloorPreview: true } preview ? preview : null;
     private bool SelectedRunOnPage => _selectedRun >= _pageStart && _selectedRun < _pageStart + _pageSize;
 
@@ -1137,8 +1181,8 @@ internal sealed partial class ReviewView : IDisposable
     private string? RecommendationProgress()
     {
         if (_reviewedRun is not { } path) return null;
-        if (_pendingAnalysis?.Path == path) return "等待计算…";
-        if (!_deepAnalysis && _analysisRun?.Path == path && _reportTask is { IsCompleted: false })
+        if (_pendingAnalysis?.Key == path || _queuedReport?.Key == path) return "等待计算…";
+        if (!_deepAnalysis && _analysisRun?.Key == path && _reportTask is { IsCompleted: false })
             return _pendingAnalysis is null ? "正在计算推荐…" : "正在停止…";
         return _analysisIssues.GetValueOrDefault(path);
     }
@@ -1146,7 +1190,7 @@ internal sealed partial class ReviewView : IDisposable
     private void ApplyRunFilters()
     {
         _visibleRuns = _filters.Match(_index.Runs, _profile);
-        _selectedRun = _visibleRuns.FindIndex(r => r.Path == _reviewedRun);
+        _selectedRun = _visibleRuns.FindIndex(r => r.Path == RunChoice.FilePath(_reviewedRun));
         if (_selectedRun < 0)
         {
             // A filter is not a request to open or analyze the first match. Detach
@@ -1172,19 +1216,21 @@ internal sealed partial class ReviewView : IDisposable
             _mainStatus.Text = unavailable.UnsupportedReason;
     }
 
-    private bool CanStart => _analysisRun == null && _pendingAnalysis == null && !_analysisBlocked;
+    private bool CanStart => _analysisRun == null && _pendingAnalysis == null && _queuedReport == null && !_analysisBlocked;
     private bool ViewingOtherRun => _pendingAnalysis != null ||
-        (_analysisRun != null && _analysisRun.Path != _reviewedRun);
+        (_analysisRun != null && _analysisRun.Key != _reviewedRun);
 
-    private void Browse()
+    private void Browse(RunChoice? requested = null)
     {
-        if (SelectedRun is not { } run) return;
-        if (_reviewedRun == run.Path && (_readTask != null || _analysisRun?.Path == run.Path)) return;
-        if (_reviewedRun == run.Path && _report != null &&
-            (!CanStart || !NeedsBattles(run.Path, _report))) return;
+        if ((requested ?? SelectedRun) is not { } run) return;
+        bool sameRecording = RunChoice.FilePath(_reviewedRun) == run.Path;
+        bool passive = requested != null || run.Aiow;
+        if (_reviewedRun == run.Key && (_readTask != null || _analysisRun?.Key == run.Key)) return;
+        if (_reviewedRun == run.Key && _report != null &&
+            (!CanStart || !NeedsBattles(run.Key, _report))) return;
         CancelBrowseRead();
-        if (_analysisRun?.Path != run.Path) CheckSessionInputs(run);
-        _reviewedRun = run.Path;
+        if (_analysisRun?.Key != run.Key) CheckSessionInputs(run);
+        _reviewedRun = run.Key;
         _readTask = null;
         _readRun = null;
         _report = null;
@@ -1199,30 +1245,36 @@ internal sealed partial class ReviewView : IDisposable
             Switch(_tab);
             _mainStatus.Text = run.UnsupportedReason;
         }
-        else if (_analysisRun?.Path == run.Path && _analysisPreview is { } preview)
-            Display(preview);
-        else if (_saved.TryGetValue(run.Path, out var saved))
-            ShowSaved(run, saved, CanStart);
+        else if (_queuedReport?.Key == run.Key)
+        {
+            _mainStatus.Text = $"完成当前分析后生成 {run.ReportName}。";
+            Switch(_tab, sameRecording ? _positionId : null, preserveListScroll: sameRecording);
+        }
+        else if (_analysisRun?.Key == run.Key && _analysisPreview is { } preview)
+            Display(preview, preserveSelection: sameRecording);
+        else if (_saved.TryGetValue(run.Key, out var saved))
+            ShowSaved(run, saved, CanStart && !passive);
         else
         {
-            Switch(_tab);
+            Switch(_tab, sameRecording ? _positionId : null, preserveListScroll: sameRecording);
             _readRun = run;
             // Remember the intent at click time. Finishing A during the read
             // must not silently turn a look at B into a request to analyze B.
-            _readMayAnalyze = CanStart;
-            _readTask = ReviewWorker.ReadSaved(run.Path, run.SavedFormat,
-                !run.Legacy && run.ReplayAvailable ? _index.ReplayRevision : 0, run.SavedBucket);
+            _readMayAnalyze = CanStart && !passive && (!run.SupportsAiow || run.ReportFormat == 0);
+            _readTask = ReviewWorker.ReadSaved(run.Path, run.ReportFormat,
+                !run.Legacy && (run.ReplayAvailable || run.ReportFormat == 24) ? _index.ReplayRevision : 0,
+                run.ReportBucket, run.Aiow);
         }
         UpdateActions();
     }
 
     private void ShowSaved(RunChoice run, Report saved, bool mayAnalyze)
     {
-        if (mayAnalyze && CanStart)
+        if (mayAnalyze && CanStart && !run.SupportsAiow)
             OwnBattles(run, saved);
-        else if (_analysisRun?.Path != run.Path && _pendingAnalysis?.Path != run.Path)
-            ReadBattlesOnly(run.Path, saved);
-        Display(saved);
+        else if (_analysisRun?.Key != run.Key && _pendingAnalysis?.Key != run.Key)
+            ReadBattlesOnly(run.Key, saved);
+        Display(saved, preserveSelection: RunChoice.FilePath(_run) == run.Path);
     }
 
     private void Analyze(bool refresh = false)
@@ -1235,12 +1287,20 @@ internal sealed partial class ReviewView : IDisposable
             UpdateActions();
             return;
         }
-        if (_analysisBlocked || _analysisRun?.Path == run.Path) return;
-        if (_reviewedRun != run.Path)
+        if (_analysisBlocked || _analysisRun?.Key == run.Key) return;
+        if (_reviewedRun != run.Key)
         {
             Browse();
-            if (_analysisRun == null || _analysisRun.Path == run.Path) return;
+            if (_analysisRun == null || _analysisRun.Key == run.Key) return;
         }
+        if (!refresh && (CanQueueReport(run) || _queuedReport?.Key == run.Key))
+        {
+            _queuedReport = _queuedReport?.Key == run.Key ? null : run;
+            _dirty = true;
+            UpdateActions();
+            return;
+        }
+        _queuedReport = null;
         CancelBrowseRead();
         _readTask = null;
         _readRun = null;
@@ -1278,21 +1338,22 @@ internal sealed partial class ReviewView : IDisposable
 
     private void StartAnalysis(RunChoice run, bool refresh)
     {
-        _analysisIssues.Remove(run.Path);
-        var saved = _saved.GetValueOrDefault(run.Path);
+        _analysisIssues.Remove(run.Key);
+        var saved = _saved.GetValueOrDefault(run.Key);
         if (!refresh && saved != null)
         {
             OwnBattles(run, saved);
-            if (_reviewedRun == run.Path && _report != saved) Display(saved);
+            if (_reviewedRun == run.Key && _report != saved) Display(saved);
             UpdateActions();
             return;
         }
-        if (refresh) ForgetBattles(run.Path);
+        if (refresh) ForgetBattles(run.Key);
         _analysisRun = run;
         _analysisPreview = saved;
-        _reportTask = _worker.Analyze(run.Path, refresh);
-        if (_reviewedRun == run.Path) _dirty = true;
-        if (_reviewedRun == run.Path && _report is null)
+        _reportTask = _worker.Analyze(run.Path, refresh || run.SupportsAiow && saved == null && run.ReportFormat > 0,
+            aiow: run.Aiow);
+        if (_reviewedRun == run.Key) _dirty = true;
+        if (_reviewedRun == run.Key && _report is null)
             _mainStatus.Text = "正在分析这局…";
         UpdateActions();
     }
@@ -1303,8 +1364,8 @@ internal sealed partial class ReviewView : IDisposable
         {
             _analysisPreview = preview;
             if (!preview.FloorPreview) _queueDirty = true;
-            if (_reviewedRun == _analysisRun?.Path)
-                Display(preview, preserveSelection: _report is not null);
+            if (_reviewedRun == _analysisRun?.Key)
+                Display(preview, preserveSelection: _report is not null || _positionId != null);
         }
         if (_listTask is { IsCompleted: true } list)
         {
@@ -1315,7 +1376,12 @@ internal sealed partial class ReviewView : IDisposable
                 // Coalesce rapid changes. Reuse a wider response, and follow
                 // a narrower one with at most one read for the current range.
                 if (received.Covers(_filters.RunLimit) || !_index.Covers(_filters.RunLimit))
+                {
                     _index = received;
+                    foreach (var slot in _savedDuringListing)
+                        _index.RecordSaved(slot.Path, slot.Aiow);
+                }
+                _savedDuringListing.Clear();
                 if (!_index.Covers(_filters.RunLimit)) Refresh();
                 LoadRunChoices();
                 ApplyRunFilters();
@@ -1348,18 +1414,27 @@ internal sealed partial class ReviewView : IDisposable
             {
                 var saved = read.GetAwaiter().GetResult();
                 if (saved is not null)
-                    _saved[run.Path] = saved;
-                if (_reviewedRun == run.Path)
+                {
+                    _saved[run.Key] = saved;
+                    _analysisIssues.Remove(run.Key);
+                }
+                if (_reviewedRun == run.Key)
                 {
                     // A newer live preview always wins over a slower disk read.
-                    if (_analysisRun?.Path == run.Path && _analysisPreview is { } live)
-                        Display(live, preserveSelection: _report is not null);
+                    if (_analysisRun?.Key == run.Key && _analysisPreview is { } live)
+                        Display(live, preserveSelection: _report is not null || _positionId != null);
                     else if (saved is not null)
                         ShowSaved(run, saved, mayAnalyze);
                     else if (CanStart && mayAnalyze)
                         StartAnalysis(run, false);
+                    else if (run.SupportsAiow && run.ReportFormat > 0 && _analysisRun?.Key != run.Key)
+                    {
+                        _analysisIssues[run.Key] = run.NeedsCardRebuild
+                            ? "旧版 SpireNet 报告合并了同名手牌的推荐权重。新版会按单张计算，保留旧版文件。"
+                            : "保存的报告版本或内容无法核对。其他报告不受影响。";
+                    }
                     else if (_report is null)
-                        _mainStatus.Text = _analysisRun?.Path == run.Path
+                        _mainStatus.Text = _analysisRun?.Key == run.Key
                             ? "正在分析这局…" : "这局还没有分析结果。";
                 }
             }
@@ -1373,37 +1448,42 @@ internal sealed partial class ReviewView : IDisposable
             var deep = _deepAnalysis;
             _deepAnalysis = false;
             _reportTask = null;
-            if (_reviewedRun == finished.Path || (next is not null && _reviewedRun == next.Path)) _dirty = true;
+            if (_reviewedRun == finished.Key || (next is not null && _reviewedRun == next.Key)) _dirty = true;
             _backgroundStatus.Visible = false;
             bool completed = false;
             try
             {
                 var result = analysis.GetAwaiter().GetResult();
-                _saved[finished.Path] = result;
+                _saved[finished.Key] = result;
+                if (finished.SupportsAiow && result is { SavedAt.Length: > 0, CacheFormat: 24 })
+                {
+                    _index.RecordSaved(finished.Path, finished.Aiow);
+                    if (_listTask != null) _savedDuringListing.Add((finished.Path, finished.Aiow));
+                }
                 _analysisPreview = result;
                 _queueDirty = true;
-                if (_reviewedRun == finished.Path)
-                    Display(result, preserveSelection: _report is not null);
+                if (_reviewedRun == finished.Key)
+                    Display(result, preserveSelection: _report is not null || _positionId != null);
                 completed = true;
             }
             catch (OperationCanceledException)
             {
-                if (!deep) _analysisIssues[finished.Path] = "分析已停止";
-                if (_reviewedRun == finished.Path)
+                if (!deep) _analysisIssues[finished.Key] = "分析已停止";
+                if (_reviewedRun == finished.Key)
                     _mainStatus.Text = "分析已停止。";
             }
             catch (Exception error)
             {
                 _diagnose.Visible = true;
-                if (!deep) _analysisIssues[finished.Path] = "计算失败，请重试";
-                if (_report is null && _reviewedRun == finished.Path)
+                if (!deep) _analysisIssues[finished.Key] = "计算失败，请重试";
+                if (_report is null && _reviewedRun == finished.Key)
                     _mainStatus.Text = "计算失败，可点击上方「安装自检」。";
-                if (next is not null && _reviewedRun == next.Path && _report is null)
+                if (next is not null && _reviewedRun == next.Key && _report is null)
                     _mainStatus.Text = "这局还没有分析结果。";
                 _analysisBlocked = next is not null;
                 _pendingAnalysis = null;
                 _backgroundStatus.Visible = true;
-                _backgroundStatus.Text = $"{finished.Date} {finished.Title} 分析失败：{error.Message}" +
+                _backgroundStatus.Text = $"{finished.Date} {finished.Title} · {finished.ReportName} 分析失败：{error.Message}" +
                     (next is null ? "" : "；未开始另一局，请重开游戏后再试。");
                 GD.PushWarning("[SpireReview] " + error.Message);
             }
@@ -1411,22 +1491,30 @@ internal sealed partial class ReviewView : IDisposable
             {
                 StopBattleWork();
                 _analysisPreview = null;
-                if (_reviewedRun == finished.Path)
+                if (_reviewedRun == finished.Key)
                 {
-                    if (_report is null) Switch(_tab);
+                    if (finished.SupportsAiow && _saved.TryGetValue(finished.Key, out var prior))
+                    {
+                        Display(prior, preserveSelection: true);
+                        ReadBattlesOnly(finished.Key, prior);
+                    }
+                    else if (_report is null) Switch(_tab);
                     else if (_tab == Tab.Curve && _report.Points.Any(p => p.Id == _positionId && p.HasMenuPreview))
                         Switch(_tab, _positionId, preserveListScroll: true);
                 }
                 if (_pendingAnalysis == null) _analysisRun = null;
             }
-            else if (next == null && !_combatPanel.Busy && !NeedsBattles(finished.Path, _analysisPreview!))
+            else if (next == null && !_combatPanel.Busy && !NeedsBattles(finished.Key, _analysisPreview!))
             {
                 StopBattleWork();
                 EndAnalysis();
+                if (finished.Aiow && _reviewedRun == finished.Key && _overlay.Visible)
+                    ReadBattlesOnly(finished.Key, _saved[finished.Key]);
             }
             UpdateActions();
         }
         StartPendingIfReady();
+        StartQueuedReport();
     }
 
     private void ShowError(Exception error)
@@ -1443,21 +1531,40 @@ internal sealed partial class ReviewView : IDisposable
         var waiting = !SelectedRunOnPage || selected is null || _pendingAnalysis is not null ||
             !string.IsNullOrEmpty(selected.UnsupportedReason);
         bool busy = _analysisRun != null;
-        bool active = busy && selected?.Path == _analysisRun?.Path;
-        bool showing = _report != null && selected?.Path == _reviewedRun;
+        bool active = busy && selected?.Key == _analysisRun?.Key;
+        bool showing = _report != null && selected?.Key == _reviewedRun;
         _refresh.Disabled = _listTask != null;
-        _analyze.Text = active ? "分析中…" : reading ? "读取中…" : busy ? "改为分析这局" :
-            showing && !NeedsBattles(_reviewedRun!, _report!) ? "打开这局" : "分析这局";
-        _analyze.Disabled = waiting || reading || active || _analysisBlocked;
-        _reanalyze.Text = "重新分析";
-        _reanalyze.Disabled = waiting || reading || busy || !showing || _analysisBlocked;
+        bool reports = selected?.SupportsAiow == true;
+        bool complete = showing && (!reports || HasCompletedReport(_reviewedRun!)) &&
+            !NeedsBattles(_reviewedRun!, _report!);
+        bool queued = selected != null && _queuedReport?.Key == selected.Key;
+        bool rebuild = selected is { SupportsAiow: true, ReportFormat: > 0 } && selected.Key == _reviewedRun &&
+            !showing && !reading && !active && _analysisIssues.ContainsKey(selected.Key);
+        _analyze.Text = active ? "分析中…" : reading ? "读取中…" : queued ? "取消排队" :
+            reports && complete ? "已打开" : CanQueueReport(selected) ? "接着生成" :
+            busy ? "改为分析这局" : rebuild ? "打开报告" : complete ? "打开这局" : !reports ? "分析这局" :
+            showing && HasCompletedReport(_reviewedRun!) ? "补全战斗" : "生成报告";
+        _analyze.Disabled = waiting || reading || active || _analysisBlocked || (reports && complete) ||
+            (rebuild && !busy && !queued);
+        _analyze.TooltipText = queued ? "仅取消排队的报告，当前分析会继续。" :
+            CanQueueReport(selected) ? "当前报告和战斗分析全部结束后，自动生成这一份。" : "";
+        _reanalyze.Text = reports ? "重新生成" : "重新分析";
+        _reanalyze.Disabled = waiting || reading || busy || (!showing && !rebuild) || _analysisBlocked;
+        if (rebuild && !queued && _pendingAnalysis == null && !_analysisBlocked)
+            _mainStatus.Text = _analysisIssues[selected!.Key] +
+                $" 点击左下角的「{(busy ? _analyze.Text : _reanalyze.Text)}」。";
+        else if (selected is { SupportsAiow: true } && selected.Key == _reviewedRun && _report == null &&
+            !reading && !active && _pendingAnalysis == null && !_analysisBlocked && !_analysisIssues.ContainsKey(selected.Key))
+            _mainStatus.Text = queued ? $"完成当前分析后生成 {selected.ReportName}。" :
+                $"本局尚无 {selected.ReportName}，点击左下角的「{_analyze.Text}」。";
+        UpdateReportMenu(selected);
     }
 
     private void Display(Report report, bool preserveSelection = false)
     {
         if (report.FloorPreview && report != FloorOverview) return;
         _headline.Text = report.Title + "  ·  " + report.Result;
-        var profile = _reviewedRun is null ? "" : "    " + _profile.Label(_reviewedRun);
+        var profile = _reviewedRun is null ? "" : "    " + _profile.Label(RunChoice.FilePath(_reviewedRun)!);
         var info = report.Date + profile + "    " + report.Version;
         if (report.FloorPreview)
         {
@@ -1478,6 +1585,11 @@ internal sealed partial class ReviewView : IDisposable
             _mainStatus.Text += report.FromCache ? $"    本地结果 · {stamp}" : $"    已保存 · {stamp}";
         }
         _mainStatus.TooltipText = report.Model.Count > 0 ? "模型  " + string.Join("、", report.Model) : "";
+        if (report.OldReplay)
+        {
+            _mainStatus.Text += "    旧版重放 · 只读";
+            _mainStatus.TooltipText += "\n保留原报告的估值。重放版本已改变，请重新生成这份报告后查看战斗模拟。";
+        }
         if (report.Legacy)
         {
             _mainStatus.Text += report.Original ? "    旧版原报告" : "    旧版录制 · 0.14.3";
@@ -1769,7 +1881,7 @@ internal sealed partial class ReviewView : IDisposable
 
     private void SelectPosition(Position pos, bool userSelected = false, bool revealSelection = false)
     {
-        if (userSelected && _report != null && _reportTask is not null && _reviewedRun == _analysisRun?.Path && _pendingAnalysis is null)
+        if (userSelected && _report != null && _reportTask is not null && _reviewedRun == _analysisRun?.Key && _pendingAnalysis is null)
             _worker.Prefer(pos.Floor, pos.ReviewSource.Length > 0 ? pos.ReviewSource : pos.Id);
         if (_positionId != pos.Id)
         {
@@ -1807,7 +1919,7 @@ internal sealed partial class ReviewView : IDisposable
         if (pos.ReviewKind == "floor" || (isCombatPoint && MissingLegacyCombat(pos.Floor)))
             _practiceBar.Hide();
         else
-            _practiceBar.ShowForPoint(_reviewedRun, pos, isCombatPoint, isCombatStepTab: false);
+            _practiceBar.ShowForPoint(RunChoice.FilePath(_reviewedRun), pos, isCombatPoint, isCombatStepTab: false);
         _chart.QueueRedraw();
     }
 
@@ -1827,12 +1939,14 @@ internal sealed partial class ReviewView : IDisposable
 
     private void StartDeepAnalysis(string source)
     {
-        if (SelectedRun is not { } run || run.Path != _reviewedRun || ViewingOtherRun || _analysisBlocked || _reportTask != null ||
-            _readTask != null || _analysisBlocked || _report is null || _report.SavedAt.Length == 0)
+        if (SelectedRun is not { } run || run.Key != _reviewedRun || ViewingOtherRun || _analysisBlocked || _reportTask != null ||
+            _readTask != null || _report is null || _report.OldReplay || _report.SavedAt.Length == 0 ||
+            (run.Aiow && (_report.ReportModelHash is not { Length: 64 } || _combatPanel.ManualBusy)))
             return;
         _analysisRun = run;
         _analysisPreview = _report;
-        _reportTask = _worker.Analyze(run.Path, false, source);
+        _reportTask = _worker.Analyze(run.Path, false, source, aiow: run.Aiow,
+            expectedModel: run.Aiow ? _report.ReportModelHash : null);
         _deepAnalysis = true;
         UpdateActions();
     }
@@ -1842,7 +1956,7 @@ internal sealed partial class ReviewView : IDisposable
         var (pos, expanded, page, moreOptions, useInitial) = ComparisonState.Resolve(original, _comparisonState);
         bool preview = pos.HasMenuPreview;
         bool calculating = preview && _reportTask != null && !_deepAnalysis &&
-            _analysisRun?.Path == _reviewedRun && _pendingAnalysis == null;
+            _analysisRun?.Key == _reviewedRun && _pendingAnalysis == null;
         void RefreshBranch(Choice? branch, int nextPage, bool allOptions)
         {
             _comparisonState = new(original.Id, branch?.Action, nextPage, allOptions, useInitial);
@@ -2015,7 +2129,7 @@ internal sealed partial class ReviewView : IDisposable
                 ClearComparison();
                 ShowComparison(original);
             }, Gold));
-        else if (pos.PartialTargets)
+        else if (pos.PartialTargets && _report?.OldReplay != true)
         {
             var deep = Button("分析全部选牌");
             deep.TooltipText = "初版完成后，逐一评估这个节点下所有可选的单张卡牌。";
@@ -2024,10 +2138,9 @@ internal sealed partial class ReviewView : IDisposable
                 deep.TooltipText = "请先用 0.14.3 重新分析本局，再分析全部选牌。";
             deep.Pressed += () =>
             {
-                if (_reportTask != null || ViewingOtherRun)
+                if (_reportTask != null || ViewingOtherRun || (_useAiow && _combatPanel.ManualBusy))
                 {
-                    _mainStatus.Text = ViewingOtherRun ? "请先在左下角点击「改为分析这局」。" :
-                        "请等待当前分析完成，再点击「分析全部选牌」。";
+                    _mainStatus.Text = "请等待当前分析完成，再点击「分析全部选牌」。";
                     return;
                 }
                 StartDeepAnalysis(original.ReviewSource);
@@ -2445,10 +2558,51 @@ internal sealed class RunIndex
     [JsonPropertyName("replay_revision")] public int ReplayRevision { get; set; }
     public bool Recording { get; set; }
     public List<RunChoice> Runs { get; set; } = new();
+
+    public void RecordSaved(string path, bool aiow)
+    {
+        // ForReport can be a temporary copy. Update the actual indexed row so
+        // the disk reader still knows the location after the panel closes.
+        if (Runs.Find(r => r.Path == path) is not { SupportsAiow: true } row) return;
+        if (aiow)
+        {
+            row.AiowSavedFormat = 24;
+            row.AiowSavedBucket = RunChoice.AiowBucket;
+        }
+        else
+        {
+            row.SavedFormat = 24;
+            row.SavedBucket = "journal-0150/24";
+        }
+    }
 }
 
 internal sealed class RunChoice
 {
+    internal const string AiowBucket = "journal-0150/aiow/24";
+    [JsonPropertyName("aiow_saved_bucket")] public string AiowSavedBucket { get; set; } = "";
+    [JsonPropertyName("aiow_saved_format")] public int AiowSavedFormat { get; set; }
+    public bool SupportsAiow => AnalysisEngine == "0.15.0" && UnsupportedReason.Length == 0;
+    [JsonIgnore] public bool Aiow { get; private set; }
+    public bool NeedsCardRebuild => !Aiow && SavedFormat == 23 && ReplayAvailable;
+    public string ReportName => Aiow ? "AIow 报告" : "SpireNet 报告";
+    public int ReportFormat => Aiow ? AiowSavedFormat : SavedFormat;
+    public string ReportBucket => Aiow ? AiowSavedBucket : SavedBucket;
+
+    // A queued report keeps its identity when the player changes the selection.
+    // Only Path crosses a filesystem or worker boundary. '|' cannot occur in a Windows path.
+    private const string AiowPrefix = "aiow|";
+    public string Key => Aiow ? AiowPrefix + Path : Path;
+    public static bool IsAiow(string? key) => key?.StartsWith(AiowPrefix, StringComparison.Ordinal) == true;
+    public static string? FilePath(string? key) => IsAiow(key) ? key![AiowPrefix.Length..] : key;
+    public RunChoice ForReport(bool aiow)
+    {
+        if (aiow == Aiow) return this;
+        var copy = (RunChoice)MemberwiseClone();
+        copy.Aiow = aiow;
+        return copy;
+    }
+
     public string Character { get; set; } = "";
     public string Outcome { get; set; } = "";
     [JsonPropertyName("analysis_engine")] public string AnalysisEngine { get; set; } = "";
@@ -2479,6 +2633,23 @@ internal sealed class JournalSummary
 
 internal sealed class Report
 {
+    [JsonPropertyName("report_engine")] public string ReportEngine { get; set; } = "spirenet";
+    [JsonPropertyName("report_model_hash")] public string ReportModelHash { get; set; } = "";
+    [JsonPropertyName("report_run_hash")] public string ReportRunHash { get; set; } = "";
+
+    internal bool MatchesEngine(bool aiow, string? runHash = null, bool preview = false)
+    {
+        if (!aiow) return ReportEngine == "spirenet";
+        if (ReportEngine != "aiow") return false;
+        if (preview) return true;
+        return AnalysisEngine == "0.15.0" && CacheFormat == 24 &&
+            (runHash == null || ReportRunHash == runHash) &&
+            ReportModelHash is { Length: 64 } && ReportModelHash.All(c => char.IsAsciiHexDigitLower(c)) &&
+            Decisions != null && Decisions.All(row => row != null && !row.LiveResult &&
+                (row.Pwin == null && row.Top is not { Count: > 0 } ||
+                 row.ModelHash == ReportModelHash && row.Model?.StartsWith("AIow ", StringComparison.Ordinal) == true));
+    }
+
     [JsonPropertyName("floor_preview")] public bool FloorPreview { get; set; }
     public static bool IsFloorId(string? id) => id?.StartsWith("floor/", StringComparison.Ordinal) == true;
     public string? ResolveFloor(string? id)
@@ -2501,6 +2672,9 @@ internal sealed class Report
     public string Version { get; set; } = "";
     [JsonPropertyName("saved_at")] public string SavedAt { get; set; } = "";
     [JsonPropertyName("from_cache")] public bool FromCache { get; set; }
+    [JsonIgnore] public bool OldReplay { get; set; }
+    internal string? BattleModelHash => ReportEngine == "aiow" ? ReportModelHash : Legacy ? null :
+        Decisions.FirstOrDefault(row => row.ModelHash is { Length: > 0 })?.ModelHash;
     [JsonPropertyName("combat_actions")] public int CombatActions { get; set; }
     [JsonPropertyName("unvalued_actions")] public int UnvaluedActions { get; set; }
     public List<string> Model { get; set; } = new();

@@ -11,12 +11,33 @@ namespace SpireReviewInGame;
 
 internal sealed partial class ReviewView
 {
-    // Successful results are already keyed by (run, floor, starting turn).
+    // Successful results are keyed by (report, floor, starting turn).
     // Keep the matching inventory too, independently of the active scheduler.
     private readonly Dictionary<string, Dictionary<int, RecordedFight>> _inventories = new();
     private readonly Dictionary<string, string> _sessionInputs = new();
     private readonly Dictionary<string, string> _inventoryErrors = new();
     private bool _sessionOpen;
+
+    // Explicitly queue a second report without cancelling the current report
+    // or its remaining battle jobs. Choosing a different recording to analyze
+    // still uses the existing cancel-and-drain flow.
+    private RunChoice? _queuedReport;
+    private bool CanQueueReport(RunChoice? run) =>
+        run is { SupportsAiow: true } && _analysisRun is { } owner && owner.Path == run.Path &&
+        owner.Key != run.Key && !_saved.ContainsKey(run.Key);
+
+    private void StartQueuedReport()
+    {
+        if (_queuedReport is not { } next || _analysisRun != null || _pendingAnalysis != null ||
+            _reportTask != null || _combatPanel.Busy || _analysisBlocked) return;
+        _queuedReport = null;
+        if (_readRun?.Key == next.Key)
+        {
+            _readTask = null;
+            _readRun = null;
+        }
+        StartAnalysis(next, false);
+    }
 
     private Dictionary<int, RecordedFight>? RecordedFor(string? path) =>
         path == null ? null : _queueRun == path ? _recorded : _inventories.GetValueOrDefault(path);
@@ -26,6 +47,9 @@ internal sealed partial class ReviewView
 
     private bool NeedsBattles(string path, Report report)
     {
+        // AIow produces both battle modes during report generation. The
+        // background SpireNet queue must never start against an AIow report.
+        if (RunChoice.IsAiow(path) || report.OldReplay) return false;
         var recorded = RecordedFor(path);
         return Battles(report).Any(b => recorded == null || (recorded.ContainsKey(b.Floor) &&
             (!_resultsAB.ContainsKey((path, b.Floor, 1)) ||
@@ -34,7 +58,12 @@ internal sealed partial class ReviewView
 
     private void OwnBattles(RunChoice run, Report report)
     {
-        if (!NeedsBattles(run.Path, report)) return;
+        if (run.Aiow)
+        {
+            ReadBattlesOnly(run.Key, report);
+            return;
+        }
+        if (!NeedsBattles(run.Key, report)) return;
         _analysisRun = run;
         _analysisPreview = report;
         _queueDirty = _dirty = true;
@@ -74,6 +103,7 @@ internal sealed partial class ReviewView
                     _inventoryErrors.Clear();
                     _resultsAB.Clear();
                     _errorsAB.Clear();
+                    _dirty = true;
                     _sessionInputs.Clear();
                     _saved.Clear();
                     if (_reviewedRun != null && _report is { SavedAt.Length: > 0 })
@@ -87,12 +117,13 @@ internal sealed partial class ReviewView
         if (!_sessionOpen || pauseOnReturn)
         {
             _sessionOpen = true;
-            if (_report != null && _reviewedRun != null && _reviewedRun != _analysisRun?.Path &&
-                _index.Runs.Find(r => r.Path == _reviewedRun) is { } selected)
+            if (_report != null && _reviewedRun != null && _reviewedRun != _analysisRun?.Key &&
+                _index.Runs.Find(r => r.Path == RunChoice.FilePath(_reviewedRun)) is { } recording)
             {
+                var selected = recording.ForReport(_useAiow);
                 CheckSessionInputs(selected);
-                if (CanStart) OwnBattles(selected, _report);
-                else if (_browsePath != selected.Path) ReadBattlesOnly(selected.Path, _report);
+                if (CanStart && !selected.SupportsAiow) OwnBattles(selected, _report);
+                else if (_browsePath != selected.Key) ReadBattlesOnly(selected.Key, _report);
                 UpdateActions();
             }
         }
@@ -101,7 +132,7 @@ internal sealed partial class ReviewView
 
         // Legacy comparisons remain on demand when the user opens a battle.
         if (CanStart && InLab && _report?.Legacy == true && _floor > 0 &&
-            _reviewedRun == _run && SelectedRun is { } opened && opened.Path == _run &&
+            _reviewedRun == _run && SelectedRun is { } opened && opened.Key == _run &&
             RecordedFor(_run)?.ContainsKey(_floor) == true &&
             !_errorsAB.ContainsKey((_run, _floor, 0)) && !_resultsAB.ContainsKey((_run, _floor, 0)))
         {
@@ -111,6 +142,15 @@ internal sealed partial class ReviewView
         }
 
         if (_analysisRun is not { } owner) return;
+        if (owner.Aiow)
+        {
+            if (_reportTask == null && !_combatPanel.Busy)
+            {
+                StopBattleWork();
+                EndAnalysis();
+            }
+            return;
+        }
         var report = _analysisPreview is { FloorPreview: false } current ? current : null;
         if (report == null && (owner.Legacy || !owner.ReplayAvailable)) return;
         bool pending = TickBattleJobs(owner.Path, report, report?.Legacy ?? owner.Legacy, pauseOnReturn);
@@ -156,17 +196,18 @@ internal sealed partial class ReviewView
             if (Directory.Exists(checkpoints))
                 foreach (var dir in Directory.EnumerateDirectories(checkpoints, prefix))
                     foreach (var save in Files(dir, "*.save")) Add(save);
-            foreach (var dir in AdvisorModelPaths.LiveDirectories)
-                foreach (var model in Files(dir, "*.pt")) Add(model);
+            if (!run.Aiow)
+                foreach (var dir in AdvisorModelPaths.LiveDirectories)
+                    foreach (var model in Files(dir, "*.pt")) Add(model);
             stamp = key.ToString();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
-        if (stamp == null || (_sessionInputs.TryGetValue(path, out var old) && old != stamp))
+        if (stamp == null || (_sessionInputs.TryGetValue(run.Key, out var old) && old != stamp))
         {
-            ForgetBattles(path);
-            _saved.Remove(path);
+            ForgetBattles(run.Key);
+            _saved.Remove(run.Key);
         }
-        if (stamp != null) _sessionInputs[path] = stamp;
+        if (stamp != null) _sessionInputs[run.Key] = stamp;
     }
 
     // A first visit to B during A may read previously saved battle results.
@@ -187,7 +228,10 @@ internal sealed partial class ReviewView
 
     private void ReadBattlesOnly(string path, Report report)
     {
-        if (_inventories.ContainsKey(path)) return;
+        bool aiow = RunChoice.IsAiow(path);
+        if (report.OldReplay || _inventories.ContainsKey(path) || _browsePath == path ||
+            (aiow && report.ReportModelHash is not { Length: 64 })) return;
+        string run = RunChoice.FilePath(path)!;
         var jobs = Battles(report).Select(p => p.Floor).ToArray();
         if (jobs.Length == 0) return;
         CancelBrowseRead();
@@ -196,10 +240,11 @@ internal sealed partial class ReviewView
         var token = _browseStop.Token;
         _browseRead = Task.Run(async () =>
         {
-            var recorded = RecordedFloors(path, token);
+            var recorded = RecordedFloors(run, token);
             var floors = jobs.Where(recorded.ContainsKey).ToArray();
             if (report.Legacy || floors.Length == 0) return new BrowseResults(recorded, default);
-            using var reader = new CombatWorker(_worker.PythonPath, _worker.BridgePath, path);
+            using var reader = new CombatWorker(_worker.PythonPath, _worker.BridgePath, run, aiow,
+                report.BattleModelHash);
             var cache = await reader.Send(0, -1, floors, _ => { }, token).ConfigureAwait(false);
             return new BrowseResults(recorded, cache.GetProperty("hits"));
         }, token);
@@ -210,7 +255,7 @@ internal sealed partial class ReviewView
         if (_browseRead is not { IsCompleted: true } read) return;
         var path = _browsePath!;
         CancelBrowseRead();
-        if (path != _reviewedRun || path == _analysisRun?.Path) return;
+        if (path != _reviewedRun || path == _analysisRun?.Key) return;
         try
         {
             var result = read.GetAwaiter().GetResult();
@@ -224,7 +269,11 @@ internal sealed partial class ReviewView
                     _resultsAB.TryAdd((path, floor, start), hit);
                 }
         }
-        catch (Exception error) { ShowError(error); }
+        catch (Exception error)
+        {
+            _inventoryErrors[path] = error.Message;
+            ShowError(error);
+        }
         _dirty = true;
         UpdateActions();
     }

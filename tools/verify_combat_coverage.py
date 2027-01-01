@@ -57,6 +57,17 @@ def verify_coverage(ledger, rows):
                 continue
             verbs = ({"SELECT_CARD", "CONFIRM_SELECTION", "SKIP"} if act["verb"] == "choice_result"
                      else {act["verb"].upper()})
+            if row.get("observation") == "estimate_failed":
+                if (row.get("decision_verb") not in verbs or not row.get("replay_status")
+                        or not isinstance(row.get("context"), dict) or not row.get("incomplete_group")
+                        or row.get("pwin") is not None or row.get("action_after_pwin") is not None
+                        or row.get("choice_before_pwin") is not None or row.get("model") or row.get("top")
+                        or row.get("reconstructed") or row.get("live_result")
+                        or row.get("serial") and (row["session"], row["serial"]) != ref):
+                    errors.append(f"{label} 的局面、缺失原因或估值标记不符")
+                else:
+                    unvalued += 1
+                continue
             if (row.get("decision_verb") not in verbs or row.get("pwin") is None or row.get("incomplete_group")
                     or (row.get("serial") and (row.get("session"), row["serial"]) != ref)
                     or (shared or not row.get("serial")) and not row.get("reconstructed")
@@ -88,7 +99,7 @@ def main():
             report = review.read_json(args.report or args.reports_dir / saved_reports.path_for(path).name)
             result = verify_coverage(combat_actions.load(args.actions, run), report["decisions"])
             print(f"{path.name}  {result['battles']} 场战斗，{result['groups']} 组连续操作，"
-                  f"已估值 {result['covered']}/{result['actions']} 手，仅有操作记录 {result['unvalued']} 手")
+                  f"已估值 {result['covered']}/{result['actions']} 手，未估值 {result['unvalued']} 手")
             for problem in result["errors"]:
                 print(f"  {problem}")
             failed |= bool(result["errors"])

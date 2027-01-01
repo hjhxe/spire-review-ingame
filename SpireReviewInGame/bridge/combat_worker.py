@@ -50,4 +50,6 @@ if __name__ == "__main__":
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--cancel", type=Path, required=True)
     parser.add_argument("--desktop-replay", action="store_true")
+    parser.add_argument("--engine", choices=("spirenet", "aiow"), default="spirenet")
+    parser.add_argument("--model-hash", help="Use only battle results belonging to this saved report")
     serve(parser.parse_args())

@@ -17,8 +17,9 @@ filters = (ROOT / "source/RunFilters.cs").read_text(encoding="utf-8")
 models += filters.split("namespace SpireReviewInGame;", 1)[1]
 for part in ("RunRating.cs", "RunLuck.cs"):
     models += (ROOT / "source" / part).read_text(encoding="utf-8").split("namespace SpireReviewInGame;", 1)[1]
-view = source[source.index("    private void Refresh()"):source.index("    private void Switch(Tab tab,")]
+view = source[source.index("    private readonly List<(string Path, bool Aiow)> _savedDuringListing"):source.index("    private void Switch(Tab tab,")]
 view = view.replace("ReviewWorker.ReadSaved", "FakeWorker.ReadSaved")
+view += source[source.index("    private void StartDeepAnalysis("):source.index("    private void ShowComparison(")]
 session = (ROOT / "source/ReviewSession.cs").read_text(encoding="utf-8")
 view += session[session.index("    private readonly Dictionary"):session.rindex("}")]
 queue = (ROOT / "source/BattleOverview.cs").read_text(encoding="utf-8")
@@ -26,6 +27,14 @@ view += queue[queue.index("    private static Position[] Battles"):queue.index("
 view += queue[queue.index("    private bool TickBattleJobs"):queue.index("    private enum SortBy")]
 lab = (ROOT / "source/CombatLab.cs").read_text(encoding="utf-8")
 view += lab[lab.index("    private void ReceiveCombat"):lab.index("    private void SwitchLab")]
+view += lab[lab.index("    private JsonElement Result("):lab.index("    private static JsonElement Turn(")]
+view += lab[lab.index("    private void RequestLab("):lab.index("    private void RenderLab(")]
+engine = (ROOT / "source/BattleEngine.cs").read_text(encoding="utf-8")
+view += engine[engine.index("    private void UpdateReportMenu"):engine.rindex("}")]
+steps = (ROOT / "source/BattleModelStep.cs").read_text(encoding="utf-8")
+view += steps[steps.index("    private static double? ModelWinChance"):steps.index("    private ModelStep? ReadModelStep")]
+items = (ROOT / "source/BattleInventoryView.cs").read_text(encoding="utf-8")
+view += items[items.index("    private static BattleInventory? StepInventory"):items.index("    private BattleInventory? AiInventory")]
 rating = (ROOT / "source/RatingView.cs").read_text(encoding="utf-8")
 view += rating[rating.index("    private enum RatingState"):rating.rindex("}")]
 details = source[source.index("    private static string Delta("):source.index("    private static string? GapBetween(")]
@@ -52,14 +61,20 @@ class Widget {
     public void AddThemeColorOverride(string key, string color) { }
     public void Clear() { }
     public void AddItem(string value) { }
-    public void Select(int value) { }
+    public readonly string[] Entries = new string[2];
+    public int Selected;
+    public void SetItemText(int i, string text) => Entries[i] = text;
+    public void Select(int value) => Selected = value;
 }
 class GD { public static void PushWarning(string text) { } }
 class Recorder { public string Status = ""; }
 static class RunJournal { public static string? Error { get; set; } }
 class CombatWorker : IDisposable {
     public static int Reads;
-    public CombatWorker(string python,string bridge,string path) { }
+    public static (string run, bool aiow, string? hash) Last;
+    public CombatWorker(string python,string bridge,string path,bool aiow=false,string? modelHash=null) {
+        Last = (path, aiow, modelHash);
+    }
     public Task<JsonElement> Send(int floor,int start,int[] floors,Action<string> progress,CancellationToken cancel) {
         if(floor!=0 || start!=-1 || floors.Length==0)throw new Exception("passive simulation");
         Interlocked.Increment(ref Reads);
@@ -76,10 +91,21 @@ class FakeWorker {
     public int Starts, Stops;
     public TaskCompletionSource<Report> Job = new();
     public static TaskCompletionSource<Report?> Read = new();
-    public static Task<Report?> ReadSaved(string path, int format, int revision, string bucket) => Read.Task;
+    public static (string run, bool aiow, string bucket) Reading;
+    public static int ReadFormat;
+    public static Task<Report?> ReadSaved(string path, int format, int revision, string bucket, bool aiow=false) {
+        Reading = (path, aiow, bucket); ReadFormat = format;
+        return Read.Task;
+    }
     public Report? TakePreview() { var value = Preview; Preview = null; return value; }
     public void CancelAnalysis() { Stops++; }
-    public Task<Report> Analyze(string path, bool refresh) { Starts++; Job = new(); return Job.Task; }
+    public (string run,bool aiow,bool refresh) Last;
+    public string? Deep, ExpectedModel;
+    public Task<Report> Analyze(string path, bool refresh, string? deepSource=null, bool aiow=false, string? expectedModel=null) {
+        Deep=deepSource; ExpectedModel=expectedModel;
+        Last = (path, aiow, refresh);
+        Starts++; Job = new(); return Job.Task;
+    }
 }
 class ViewTests {
     static class Colors { public const string White = "white"; }
@@ -121,7 +147,14 @@ class ViewTests {
         public void CheckRecovery(bool ready) {}
         public bool TrySchedule(string path,int floor,int start){ActiveRun=path;Start=start;Jobs++;return true;}
         public bool Running(string path,int floor,int start)=>ActiveRun==path && Start==start;
-        public void Request(string path,int floor,int start,bool automatic,bool legacy)=>TrySchedule(path,floor,start);
+        public bool IsAiow;
+        public string? Hash;
+        public void Request(string path,int floor,int start,bool automatic=false,bool legacy=false,bool aiow=false,string? modelHash=null){
+            IsAiow=aiow;
+            Hash=modelHash;
+            TrySchedule(path,floor,start);
+        }
+        public void StopAiow(){ if(IsAiow) ActiveRun=null; }
         public bool Running(string path) => ActiveRun == path;
     }
     readonly CombatQueue _combatPanel = new();
@@ -161,11 +194,14 @@ class ViewTests {
     Recorder? _checkpoints;
     enum Tab { Curve, Battles, Rating }
     Tab _tab;
-    Widget _sort = new(), _lab = new();
+    Widget _sort = new(), _lab = new(), _reportMenu = new(), _reportChooser = new();
     string? _positionId, _run;
     bool _queueDirty;
     bool InLab => _tab == Tab.Battles;
     int switches;
+    void CloseInventory() {}
+    string BattleProgress(int start) => "";
+    static readonly JsonSerializerOptions InventoryJson = new() { PropertyNameCaseInsensitive=true };
     void Switch(Tab tab, string? selection = null, bool preserveListScroll = false) {
         switches++;
         _tab=tab; _run=_reviewedRun; _lab.Visible=InLab; _positionId=selection;
@@ -185,6 +221,195 @@ class ViewTests {
         view._reviewedRun = "A";
         view.StartAnalysis(view._index.Runs[0], false);
         return view;
+    }
+    static void TestAiow() {
+        var v=Setup();
+        var row=v._visibleRuns[0];
+        row.AnalysisEngine="0.15.0";
+        row.Captured=true;
+        var net = new Report { CacheFormat=24, Title="Net", SavedAt="date" };
+        var hash = new string('a',64);
+        var ai = new Report { CacheFormat=24, ReportEngine="aiow", ReportModelHash=hash, Title="AIow",
+            SavedAt="date", Points=new(){ new Position { Floor=2, ReviewKind="fight", Id="point" } } };
+        var aiKey=row.ForReport(true).Key;
+        var sim=JsonSerializer.SerializeToElement(new {model="Net"});
+        v._worker.Job.SetResult(net); v.CompletePending();
+        v._resultsAB[("A",2,1)] = sim;
+        v.Switch(Tab.Battles, "point"); v._floor=2;
+        Check(v._reportChooser.Visible && v._reportMenu.Selected==0 &&
+            v._reportMenu.Entries[0].Contains("已生成") && v._reportMenu.Entries[1].Contains("未生成"),
+            "one global report picker offers both report slots for a single recording");
+        FakeWorker.Read=new();
+        v.ChooseReport(true);
+        FakeWorker.Read.SetResult(null); v.CompletePending();
+        Check(v._report==null && v._tab==Tab.Battles && !Valid(v.Result(1)) && v._worker.Starts==1 &&
+            v._analyze.Text=="生成报告" && !v._analyze.Disabled && v._reportMenu.Selected==1,
+            "switch to empty AIow slot is passive and cannot display Net results");
+        v.Analyze();
+        Check(v._worker.Last==("A",true,false) && v._analysisRun?.Key==aiKey,
+            "generate AIow via the physical recording path");
+        v._worker.Preview = new Report { ReportEngine="aiow", Points=ai.Points };
+        v.CompletePending(); v.TickReplayQueue(); v.RequestLab(1);
+        Check(v._combatPanel.Jobs==0 && v._queueRun==null && v._browseRead==null,
+            "AIow preview never starts duplicate replay or manual work");
+        v.ChooseReport(false);
+        Check(v._report==net && v._worker.Stops==0 && v._analysisRun?.Key==aiKey &&
+              v.Result(1).Equals(sim) && v._reportMenu.Entries[1].Contains("分析中"),
+            "browse Net without cancelling AIow on the same recording");
+        v._worker.Job.SetResult(ai); v.CompletePending(); v.TickReplayQueue();
+        Check(v._saved[aiKey]==ai && v._saved["A"]==net && v._report==net && v.CanStart,
+            "background AIow completion preserves the visible Net report");
+        v.ChooseReport(true); v._browseRead!.Wait(); v.TickReplayQueue();
+        Check(CombatWorker.Last==("A",true,hash) && v._report==ai && v._tab==Tab.Battles &&
+            v._positionId=="point" && v._floor==2 && Valid(v.Result(1)) && !v.Result(1).Equals(sim) &&
+            v._combatPanel.Jobs==0 && v._analyze.Disabled && !v._reanalyze.Disabled,
+            "AIow opens with a cache-only read pinned to its model and preserves cursor");
+        v.RequestLab(3);
+        Check(v._combatPanel.ActiveRun=="A" && v._combatPanel.IsAiow && v._combatPanel.Hash==hash,
+            "manual takeover uses the same hash and original path");
+        v.ReceiveCombat("A",2,3,sim,"");
+        v.ReceiveCombat("A",2,3,sim,"",true);
+        Check(!Valid(v.Result(3)), "manual results require matching report engine and hash");
+        var step=JsonSerializer.SerializeToElement(new {modelHash=hash});
+        v.ReceiveCombat("A",2,3,step,"",true);
+        v._combatPanel.ActiveRun=null; v.TickReplayQueue();
+        Check(v.Result(3).Equals(step) && v.CanStart, "manual AIow job ends without triggering Net queue");
+        foreach(var tab in new[]{ Tab.Rating, Tab.Curve, Tab.Battles }) {
+            v.Switch(tab,"point");
+            v.ChooseReport(false); v.ChooseReport(true);
+            Check(v._tab==tab && v._positionId=="point" && v._worker.Starts==2 && v._report==ai &&
+                v.Result(3).Equals(step) && v._resultsAB[("A",2,1)].Equals(sim),
+                $"{tab} switches reports and keeps original selection without reanalysis");
+        }
+        v.Analyze(true);
+        Check(v._worker.Last==("A",true,true) && v._saved["A"]==net &&
+              !Valid(v.Result(3)) && v._resultsAB.ContainsKey(("A",2,1)),
+            "regenerating AIow clears its battle memory only");
+        v._worker.Preview = new Report { ReportEngine="aiow" }; v.CompletePending();
+        v._worker.Job.SetException(new Exception("missing model")); v.CompletePending();
+        Check(v._report==ai && v._saved[aiKey]==ai && v._saved["A"]==net && v.CanStart,
+            "failed regeneration restores previous complete report");
+        v._browseRead!.Wait(); v.TickReplayQueue();
+        v.ChooseReport(false); v._saved.Remove(aiKey);
+        row.AiowSavedFormat=24; row.AiowSavedBucket=RunChoice.AiowBucket;
+        FakeWorker.Read=new(); v.ChooseReport(true);
+        Check(FakeWorker.Reading==("A",true,RunChoice.AiowBucket),"separate AIow disk read");
+        v.ChooseReport(false);
+        FakeWorker.Read.SetResult(ai); v.CompletePending();
+        Check(v._report==net && !v._saved.ContainsKey(aiKey),"late AIow disk read cannot replace Net");
+        row.AnalysisEngine="0.14.3"; v.UpdateActions(); v.ChooseReport(true);
+        Check(!v._reportChooser.Visible && !v._useAiow && v._report==net,"legacy recordings remain Net only");
+    }
+    static void TestReportIndex() {
+        var v=Setup();
+        var row=v._visibleRuns[0];
+        row.AnalysisEngine="0.15.0"; row.Captured=true;
+        var net=new Report { CacheFormat=24, SavedAt="saved", Title="Net" };
+        var ai=new Report { CacheFormat=24, SavedAt="saved", Title="AIow", ReportEngine="aiow",
+            ReportModelHash=new string('f',64) };
+        v.TickReplayQueue();
+        v.Refresh();
+        v._worker.Job.SetResult(net); v.CompletePending();
+        Check(row.SavedFormat==24 && row.SavedBucket=="journal-0150/24" && row.AiowSavedFormat==0,
+            "Net completion updates only its own on-disk slot");
+        FakeWorker.Read=new(); v.ChooseReport(true); FakeWorker.Read.SetResult(null); v.CompletePending();
+        v.Analyze(); v._worker.Job.SetResult(ai); v.CompletePending();
+        Check(row.AiowSavedFormat==24 && row.AiowSavedBucket==RunChoice.AiowBucket && row.SavedFormat==24,
+            "AIow completion updates both the index and its visible row via the original path");
+        v._overlay.Hide(); v.TickReplayQueue();
+        Check(!v._saved.ContainsKey(row.Key),"closing panel releases the inactive Net report");
+        var stale=new RunChoice { Path="A", AnalysisEngine="0.15.0", Captured=true };
+        v._worker.ListJob.SetResult(new RunIndex { LoadedLimit=50, Runs=new(){ stale } }); v.CompletePending();
+        Check(v._visibleRuns[0]==stale && stale.SavedFormat==24 && stale.AiowSavedFormat==24 &&
+            v._savedDuringListing.Count==0, "late listing cannot erase reports saved while it was running");
+        v._overlay.Visible=true; v.TickReplayQueue(); v.Refresh();
+        FakeWorker.Read=new(); v.ChooseReport(false);
+        Check(FakeWorker.Reading==("A",false,"journal-0150/24") && FakeWorker.ReadFormat==24,
+            "Net can be read from disk before the reopened panel finishes refreshing");
+        FakeWorker.Read.SetResult(net); v.CompletePending();
+        v._overlay.Hide(); v.TickReplayQueue(); v._overlay.Visible=true; v.TickReplayQueue();
+        FakeWorker.Read=new(); v.ChooseReport(true);
+        Check(FakeWorker.Reading==("A",true,RunChoice.AiowBucket) && FakeWorker.ReadFormat==24,
+            "AIow can also be read independently after closing and reopening");
+        FakeWorker.Read.SetResult(ai); v.CompletePending();
+        Check(v._worker.Starts==2 && v._report==ai && v._reportMenu.Entries.All(s=>s.Contains("已生成")),
+            "reopening either report keeps both statuses and starts no reanalysis");
+
+        v=new ViewTests();
+        var old=new RunChoice { Path="A", AnalysisEngine="0.15.0", Captured=true, ReplayAvailable=true,
+            SavedFormat=23, SavedBucket="journal-0150", AiowSavedBucket=RunChoice.AiowBucket, AiowSavedFormat=24 };
+        v._index.Runs.Add(old); v._index.ReplayRevision=33; v.ApplyRunFilters();
+        FakeWorker.Read=new(); v.Browse(); FakeWorker.Read.SetResult(null); v.CompletePending();
+        Check(v._worker.Starts==0 && v._analyze.Disabled && !v._reanalyze.Disabled &&
+            v._reanalyze.Text=="重新生成" && v._mainStatus.Text.Contains("单张") &&
+            v._mainStatus.Text.Contains("重新生成") && v._reportMenu.Entries[0].Contains("待更新"),
+            "replayable format 23 is explained with an explicit rebuild action");
+        v.Analyze(true);
+        Check(v._worker.Last==("A",false,true),"format 23 rebuild uses Net refresh");
+        v._worker.Job.SetResult(new Report { CacheFormat=24 }); v.CompletePending();
+        Check(old.SavedFormat==23 && old.SavedBucket=="journal-0150" &&
+            v._reportMenu.Entries[0].Contains("未保存"),"unsaved report cannot replace disk metadata");
+        v.Analyze(true); v._worker.Job.SetResult(net); v.CompletePending();
+        Check(old.SavedFormat==24 && old.SavedBucket=="journal-0150/24" &&
+            old.AiowSavedFormat==24 && old.AiowSavedBucket==RunChoice.AiowBucket,
+            "rebuilding an old report leaves the AIow slot intact");
+    }
+    static void TestReportQueue() {
+        var v=Setup();
+        var row = v._visibleRuns[0];
+        row.AnalysisEngine="0.15.0";
+        var first = new Report { CacheFormat=24, SavedAt="date", Result="通关",
+            Points=new(){ new Position { Floor=2, ReviewKind="fight", Id="fight", Pwin=.2 } } };
+        var second = new Report { CacheFormat=24, SavedAt="date", ReportEngine="aiow",
+            ReportModelHash=new string('f',64) };
+        FakeWorker.Read=new();
+        v.ChooseReport(true); FakeWorker.Read.SetResult(null); v.CompletePending();
+        Check(v._analyze.Text=="接着生成","same-run second report offers a non-destructive queue");
+        v.Analyze();
+        Check(v._queuedReport?.Aiow==true && v._analyze.Text=="取消排队" && v._worker.Stops==0,
+              "enqueue another report without stopping the first");
+        v.Analyze();
+        Check(v._queuedReport==null && v._worker.Starts==1 && v._worker.Stops==0,
+              "cancel only the queued report");
+        v._worker.Job.SetResult(first); v.CompletePending();
+        void Step() { v.TickReplayQueue(); v._scan?.Wait(); v._queueDirty=true; v.TickReplayQueue(); }
+        Step();
+        Check(v._combatPanel.ActiveRun=="A" && v._analyze.Text=="接着生成",
+              "second report can also be queued behind automatic battle jobs");
+        v.Analyze();
+        v.ChooseReport(false); v.ChooseReport(true);
+        Check(v._queuedReport?.Aiow==true && v._readTask==null && v._worker.Starts==1,
+              "browsing a queued slot cannot start a second generation");
+        v.ChooseReport(false); v.Switch(Tab.Rating);
+        foreach(int mode in new[]{1,0}) {
+            Check(v._combatPanel.Start==mode && v._worker.Starts==1,
+                  "queued report waits for remaining mode "+mode);
+            v._combatPanel.ActiveRun=null;
+            v.ReceiveCombat("A",2,mode,JsonSerializer.SerializeToElement(new {ok=true}),"");
+            Step(); v.CompletePending();
+        }
+        Check(v._worker.Starts==2 && v._worker.Last==("A",true,false) && v._queuedReport==null && v._report==first,
+              "second report starts once without changing the visible report");
+        v._worker.Job.SetResult(second); v.CompletePending(); v.RenderRating();
+        Check(v.shown.HasFlag(RunAchievements.Comeback), "Net achievement is visible on its own report");
+        v.ChooseReport(true); v.RenderRating();
+        Check(v.shown==RunAchievements.None && v._ratingState==RatingState.Final,
+              "AIow does not inherit Net achievements or pending battle scores");
+        foreach(var target in new[]{"shop","*"}) {
+            v.StartDeepAnalysis(target);
+            Check(v._worker.Last==("A",true,false) && v._worker.Deep==target && v._worker.ExpectedModel==second.ReportModelHash,
+                "deep analysis pins the selected AIow report "+target);
+            v._worker.Job.SetResult(second); v.CompletePending();
+        }
+        v.ChooseReport(false); v.RenderRating();
+        Check(v._report==first && v.shown.HasFlag(RunAchievements.Comeback),
+              "switching back restores the one Net achievement");
+        v._saved[row.ForReport(true).Key] = new Report { OldReplay=true, SavedAt="date", ReportEngine="aiow",
+            ReportModelHash=second.ReportModelHash, Points=first.Points };
+        v.ChooseReport(true); v.RenderRating();
+        Check(v._report!.OldReplay && v._browseRead==null && v._analysisRun==null && !v.CanRequestBattle &&
+            v._combat?.Pending==0 && v._mainStatus.Text.Contains("旧版重放") && !v._reanalyze.Disabled,
+            "outdated replay opens read-only with no silent simulation or pending score");
     }
     static void TestRatingStatus() {
         var v = Setup();
@@ -386,6 +611,9 @@ class ViewTests {
     public static void Run() {
         TestRange();
         TestRunOwnership();
+        TestAiow();
+        TestReportQueue();
+        TestReportIndex();
         TestRatingStatus();
         TestPreviewAchievements();
         var v = Setup();
@@ -616,6 +844,10 @@ class Program {
         ViewTests.Check(File.Exists(Path.Combine(args[0], "bridge", "cleaned")), "worker cancellation waits for child cleanup");
         var result = await worker.Analyze("B", false).WaitAsync(TimeSpan.FromSeconds(10));
         ViewTests.Check(result.Title == "B", "real worker can start next analysis after cleanup");
+        worker.ParallelFloors = true;
+        var ai = await worker.Analyze("ai",false,aiow:true).WaitAsync(TimeSpan.FromSeconds(10));
+        ViewTests.Check(ai.ReportEngine=="aiow" && ai.ReportModelHash.Length==64,
+            "real worker sends AIow engine and runs a single report producer");
 
         var run = Path.Combine(args[0], "cache-test.run");
         File.WriteAllText(run, Guid.NewGuid().ToString());
@@ -647,6 +879,24 @@ class Program {
                     ViewTests.Check((await ReviewWorker.ReadSaved(run, format, 24, bucket) != null) == (format == 24),
                         $"only reuse single-card weights when replay is available, format {format}");
             }
+            var aiowPath=Path.Combine(reports,RunChoice.AiowBucket,hash+".json");
+            Directory.CreateDirectory(Path.GetDirectoryName(aiowPath)!);
+            foreach (var mode in new[] { "ok", "engine", "hash", "run", "mixed", "live" }) {
+                var id=new string('b',64);
+                File.WriteAllText(aiowPath,JsonSerializer.Serialize(new {
+                    cache_format=24, analysis_engine="0.15.0", saved_at="date",
+                    report_engine=mode=="engine"?"spirenet":"aiow", report_run_hash=mode=="run"?"wrong":hash,
+                    report_model_hash=mode=="hash"?"bad":id,
+                    decisions=new[]{new {pwin=.5,model=mode=="mixed"?"Net":"AIow 0.1.1",model_hash=id,live_result=mode=="live"}}
+                }));
+                var stored=await ReviewWorker.ReadSaved(run,24,0,RunChoice.AiowBucket,true);
+                ViewTests.Check((stored!=null)==(mode=="ok") &&
+                    (await ReviewWorker.ReadSaved(run,24,0,RunChoice.AiowBucket))==null &&
+                    (await ReviewWorker.ReadSaved(run,24,0,"journal-0150/24",true))==null,
+                    "AIow report validates run, hash, model and bucket "+mode);
+            }
+            ViewTests.Check((await ReviewWorker.ReadSaved(run,24,25,"journal-0150/24")) is { OldReplay:true },
+                "single-card report can reopen read-only across replay revisions");
             ViewTests.Check(await ReviewWorker.ReadSaved(run, 22, 0, "../reports/legacy-0143") is null, "reject unknown cache folder");
             File.WriteAllText(cached, "broken json");
             ViewTests.Check(await ReviewWorker.ReadSaved(run, 3, 17) is null, "corrupt cache remains readable as missing");
@@ -682,11 +932,31 @@ class DetailTests {
         var empty = Rate(close, unknown, new Position { ReviewKind="fight" });
         ViewTests.Check(empty.Total == 2 && empty.Count == 0 && empty.Score == null &&
             empty.Coverage("次").Contains("0.2") && empty.Coverage("次").Contains("估值未核实"), "zero valid decisions, tolerance inclusive");
+        ViewTests.Check(Near(Rate(best, loss).Score, 62.5), "two decisions weight 100 and 50 in a 1:3 ratio");
         var options = Enumerable.Repeat(best, 10).Append(loss).Append(close).ToArray();
         var decisions = Rate(options);
-        double expected = 100 * Math.Pow(2, -(.8/11 + .2/2));
-        ViewTests.Check(decisions.Count == 11 && Math.Abs(decisions.Score!.Value - expected) < 1e-9,
-            "decision losses aggregated before conversion, worst two of eleven");
+        double expected = 100 - 50.0 * 21 / 121;
+        ViewTests.Check(decisions.Count == 11 && Near(decisions.Score, expected) &&
+            Near(Rate(options.Skip(1).ToArray()).Score, 100 - 50.0 * 19 / 100),
+            "one 50-point decision among ten or eleven valid choices, no decile cutoff");
+        var worse = ChoiceAt(.3, .362);
+        var mixed = new Report { Points = [loss, best, worse] };
+        // The three scores are 50, 100, 25. Compare against all nine ordered pairs.
+        double[] scores = [50, 100, 25];
+        double pairMean = (from x in scores from y in scores select Math.Min(x, y)).Average();
+        ViewTests.Check(Near(RunRating.Decisions(mixed).Score, pairMean) &&
+            Near(RunRating.Decisions(mixed, aiFirst:true).Score, pairMean) &&
+            Near(Rate(worse, loss, best, best, worse, loss).Score, pairMean) &&
+            Near(Rate(loss, loss, loss).Score, 50),
+            "same rule for actual and AI choices, independent of order and duplicated distributions");
+        var extreme = ChoiceAt(.3, .572);
+        double WithMistakes(Position mistake, int times) =>
+            Rate(Enumerable.Repeat(best, 60 - times).Concat(Enumerable.Repeat(mistake, times)).ToArray()).Score!.Value;
+        double singleExtreme = WithMistakes(extreme, 1);
+        ViewTests.Check(singleExtreme > 100 - 200.0/60 && singleExtreme < WithMistakes(worse, 1) &&
+            WithMistakes(worse, 3) < singleExtreme && WithMistakes(worse, 6) < WithMistakes(worse, 3) &&
+            Near(extreme.ChoiceLoss, .272),
+            "one outlier has bounded influence, repeated mistakes accumulate, review loss stays raw");
         var nested = ChoiceAt(.6, .6);
         var played = nested.ChoiceResults[0];
         played.TargetCount = 2;
@@ -1397,7 +1667,7 @@ import argparse, json, os, time
 from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument('command')
-for name in ('output', 'run', 'preview', 'priority', 'cancel', 'run-limit'): p.add_argument('--' + name)
+for name in ('output', 'run', 'preview', 'priority', 'cancel', 'run-limit', 'engine'): p.add_argument('--' + name)
 for name in ('progressive', 'floor-preview', 'desktop-replay', 'refresh'): p.add_argument('--' + name, action='store_true')
 a = p.parse_args()
 if a.command == 'list':
@@ -1407,6 +1677,11 @@ if a.command == 'list':
 assert a.floor_preview
 assert os.environ["SPIRE_REVIEW_WORKERS"] == ("2" if a.run == "A" else "1")
 assert os.environ["SPIRE_REVIEW_PRIORITY"] == "normal"
+if a.run == 'ai':
+    assert a.engine == 'aiow'
+    Path(a.output).write_text(json.dumps({'report_engine':'aiow','report_model_hash':'b'*64,
+        'analysis_engine':'0.15.0','cache_format':24}))
+    raise SystemExit
 if a.run == 'A':
     Path(a.preview).write_text(json.dumps({'title': 'A preview'}))
     until = time.monotonic() + 8

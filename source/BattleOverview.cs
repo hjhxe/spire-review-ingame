@@ -298,7 +298,7 @@ internal sealed partial class ReviewView
     private static readonly string[] Orders={"按楼层","按胜率变化","按与 AI 的战后血量差","按实际掉血"};
     private void OrderByMetric(int i){_order=(SortBy)i;_dirty=_reveal=true;}
 
-    private sealed record Fight(Position Node,string Name,double? Win,double? End,double? Ai,string State,string Reason)
+    private sealed record Fight(Position Node,string Name,double? Before,double? After,double? Win,double? End,double? Ai,string State,string Reason)
     {
         public int Floor=>Node.Floor;
         public double? Start=>Node.Battle?.StartHp;
@@ -317,7 +317,7 @@ internal sealed partial class ReviewView
         bool missing=RecordedFor(_run) is { } recorded && !recorded.ContainsKey(p.Floor);
         string scanError = InventoryError(_run);
         string state=reason==CombatReviewPanel.Stopped?"已停止":failed?"重打失败":Valid(sim)?"缺血量":scanError!=""?"读取失败":missing?"缺录制":
-            _combatPanel.Running(_run,p.Floor,1)?"重打中":_queueRun!=_run?"未分析":_paused?"已暂停":"排队中";
+            _combatPanel.Running(RunChoice.FilePath(_run),p.Floor,1,_useAiow)?"重打中":_useAiow || _queueRun!=_run?"未分析":_paused?"已暂停":"排队中";
         if(failed || !Yes(sim,"ok") || Num(sim,"floor")!=p.Floor || Num(sim,"fromTurn")!=1 || Num(sim,"maxTurns")!=0)
             ai=null;
         if(actual.HasValue && end.HasValue && actual.Value!=end.Value){
@@ -326,7 +326,9 @@ internal sealed partial class ReviewView
         string name=p.Encounter.Length>0?p.Encounter:p.Stage.Length>0?p.Stage:"战斗";
         if(name.StartsWith('与') && name.EndsWith("战斗") && name.Length>3)name=name[1..^2];
         var win=p.ReviewKind=="fight"?p.Change:p.Battle?.ActualWin-p.Battle?.Before;
-        return new Fight(p,name,win,actual,ai,state,reason??(scanError!=""?scanError:missing?"缺少本场战斗动作录制":""));
+        var before=p.ReviewBefore;
+        var after=p.Pwin;
+        return new Fight(p,name,before,after,win,actual,ai,state,reason??(scanError!=""?scanError:missing?"缺少本场战斗动作录制":""));
     }
     private double? Metric(Fight f)=>_order switch{
         SortBy.Gap=>f.Gap,SortBy.Damage=>-f.Damage,_=>f.Win
@@ -348,13 +350,13 @@ internal sealed partial class ReviewView
     private string Detail(Fight f)=>_order switch{
         SortBy.Gap=>$"实战 {Number(f.End)}   AI {Number(f.Ai)}",
         SortBy.Damage=>$"{Number(f.Start)} → {Number(f.End)} HP",
-        _=>$"{Percent(f.Node.ReviewBefore)} → {Percent(f.Node.Pwin)}"
+        _=>$"{Percent(f.Before)} → {Percent(f.After)}"
     };
     private string MetricName=>_order switch{
         SortBy.Gap=>"实战 − AI",SortBy.Damage=>"净掉血",_=>"胜率变化"
     };
     private string Hint(Fight f)=>
-        $"第 {f.Floor} 层  ·  {f.Name}\n预计通关率  {Pc(f.Node.ReviewBefore)} → {Pc(f.Node.Pwin)}  ({WinText(f.Win)} 个百分点)\n"+
+        $"第 {f.Floor} 层  ·  {f.Name}\n{(_useAiow?"AIow ":"")}预计通关率  {Pc(f.Before)} → {Pc(f.After)}  ({WinText(f.Win)} 个百分点)\n"+
         $"实战  {Number(f.Start)} → {Number(f.End)} HP    AI 战后  {(f.Ai.HasValue?Number(f.Ai)+" HP":f.State)}\n"+
         $"实战 − AI  {Signed(f.Gap," HP")}    实战药水  {Join(ActualPotions(f.Node))}"+
         (f.Node.Battle?.Actual==null && f.End.HasValue?"\n战后血量来自同一场战斗的结束记录。":"") +
@@ -379,7 +381,7 @@ internal sealed partial class ReviewView
         if(!SideList){_reveal=false;return;}
         if(_pile.HasValue){ InventorySidebar(); _reveal=false;return; }
         var top=Row(_stack,6);
-        TextCell(top,"战斗总览",21,Gold);
+        TextCell(top,_useAiow ? "AIow · 战斗总览" : "战斗总览",21,Gold);
         TextCell(top,$"{at+1} / {fights.Length}",16,Muted,76,true);
         Menu(_stack,Orders,(int)_order,OrderByMetric,200);
         var head=Row(_stack,6);
@@ -473,7 +475,7 @@ internal sealed partial class ReviewView
         Pick(line,"→",()=>ResetBattle(fights[at+1].Floor),disabled:at==fights.Length-1,tip:"下一场战斗");
         var title=TextCell(line,$"第 {f.Floor} 层   {f.Name}",21,Mark);
         title.TooltipText=Hint(f);
-        BattleSummary(DetailWidth >= 975 ? line : Row(_lab, 6), f);
+        BattleSummary(DetailWidth >= (_report?.Legacy == true ? 975 : 1150) ? line : Row(_lab, 6), f);
         ComparisonControls(line);
     }
 }

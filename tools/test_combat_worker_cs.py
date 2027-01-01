@@ -24,11 +24,16 @@ import sys, os, json, time
 from pathlib import Path
 flag = Path(sys.argv[sys.argv.index("--cancel")+1])
 path = sys.argv[sys.argv.index("--run")+1]
+aiow = "--engine" in sys.argv and sys.argv[sys.argv.index("--engine")+1] == "aiow"
+pin = sys.argv[sys.argv.index("--model-hash")+1] if "--model-hash" in sys.argv else None
 def respond(**items):
     print("@result " + json.dumps(items,ensure_ascii=False),flush=True)
 def data(f,start):
-    return dict(ok=True,floor=f,mode="takeover" if start else "diff",fromTurn=start,maxTurns=0,
-                pid=os.getpid(),run=path,fromCache=True,label="中文结果")
+    result = dict(ok=True,floor=f,mode="takeover" if start else "diff",fromTurn=start,maxTurns=0,
+                  pid=os.getpid(),run=path,fromCache=True,label="中文结果")
+    if aiow and f != 74 or not aiow and f == 75:
+        result.update(engine="aiow",modelHash="verified-model",attempt="attempt",playerSteps=[dict(seq=1)],pin=pin)
+    return result
 for line in sys.stdin:
     msg=json.loads(line)
     if "floors" in msg:
@@ -42,7 +47,7 @@ for line in sys.stdin:
         continue
     f=msg["floor"]
     hold=Path("hold-"+str(f))
-    if hold.exists():
+    if hold.exists() and not aiow:
         print("@progress holding "+str(f),flush=True)
         while hold.exists() and not flag.exists():
             time.sleep(0.01)
@@ -206,6 +211,61 @@ internal class View
         Check(!received.Contains((70,1)) && other.GetProperty("run").GetString()=="b"
               && other.GetProperty("pid").GetInt32()!=recovered,"no stale reply on report switch");
         panel.DropOtherRun(null);
+    }
+
+    private async Task AiowCases()
+    {
+        using var aiowPanel = new CombatScheduler(Environment.GetCommandLineArgs()[1], Environment.GetCommandLineArgs()[2]);
+        var view = new View(aiowPanel);
+        var replies = new List<(int floor,int start,JsonElement data,string error)>();
+        aiowPanel.AiowFinished += (_,floor,start,data,error)=>replies.Add((floor,start,data,error));
+        File.WriteAllText("hold-8","1");
+        aiowPanel.Request("run",8,1,automatic:true);
+        await view.Until(()=>aiowPanel.Progress=="holding 8");
+        aiowPanel.Request("run",8,1,aiow:true,modelHash:"verified-model");
+        Check(aiowPanel.Waiting("run",8,1,true) && !aiowPanel.Waiting("run",8,1),
+            "AIow cannot adopt an in-flight Net job on the same battle");
+        await view.Until(()=>!aiowPanel.Busy);
+        File.Delete("hold-8");
+        Check(replies.Count==1 && replies[0].error=="" && view.received.Count==0,
+            "AIow result is routed only to its own handler");
+        Check(replies[0].data.GetProperty("pin").GetString()=="verified-model",
+            "queued AIow request forwards the report model hash");
+        int pid=replies[0].data.GetProperty("pid").GetInt32();
+        aiowPanel.Request("run",8,0,aiow:true,modelHash:"verified-model");
+        await view.Until(()=>!aiowPanel.Busy);
+        Check(replies[1].data.GetProperty("pid").GetInt32()==pid && replies[1].start==0,
+            "AIow takeover and independent turns reuse one AIow process");
+        aiowPanel.Request("run",8,1,automatic:true);
+        await view.Until(()=>!aiowPanel.Busy);
+        Check(view._resultsAB[("run",8,1)].GetProperty("pid").GetInt32()!=pid && replies.Count==2,
+            "resuming the Net queue starts a separate process");
+        aiowPanel.Request("run",8,1,aiow:true,modelHash:"wrong");
+        await view.Until(()=>!aiowPanel.Busy);
+        Check(replies[^1].error.Length>0, "manual AIow reply rejects another report hash");
+        foreach (var hash in new[] { "verified-model", "wrong" }) {
+            using var reader=new CombatWorker(Environment.GetCommandLineArgs()[2],
+                Environment.GetCommandLineArgs()[1],"run",true,hash);
+            try {
+                var answer=await reader.Send(0,-1,new[]{2},_=>{},CancellationToken.None);
+                Check(hash=="verified-model" && answer.GetProperty("hits")[0].GetProperty("pin").GetString()==hash,
+                      "offline cache scan forwards model hash");
+            } catch(InvalidDataException) {
+                Check(hash=="wrong", "offline cache scan rejects another model hash");
+            }
+        }
+        aiowPanel.Request("run",74,1,aiow:true);
+        await view.Until(()=>!aiowPanel.Busy);
+        Check(replies[^1].error.Length>0 && view.received.Count==1, "reject unmarked AIow replies");
+        aiowPanel.Request("run",75,1);
+        await view.Until(()=>!aiowPanel.Busy);
+        Check(view._errorsAB.ContainsKey(("run",75,1)), "reject AIow data in Net results");
+        aiowPanel.Request("run",70,1,aiow:true);
+        await view.Until(()=>aiowPanel.Progress=="waiting");
+        aiowPanel.StopAiow();
+        await view.Until(()=>!aiowPanel.Busy);
+        Check(replies[^1].error==CombatReviewPanel.Stopped && !view._errorsAB.ContainsKey(("run",70,1)),
+            "AIow cancellation does not leave a Net error");
     }
 
     private async Task QueueCases()
@@ -538,6 +598,7 @@ internal class View
         using var panel=new CombatScheduler(args[0],args[1]);
         var view=new View(panel);
         await view.Cases();
+        await view.AiowCases();
         await view.QueueCases();
         using var dual=new CombatScheduler(args[0],args[1],new CombatCapacity(
             ()=>new CombatCapacity.Sample(4096,0,0)));

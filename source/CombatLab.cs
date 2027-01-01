@@ -24,7 +24,7 @@ internal sealed partial class ReviewView
     private bool _showSide, _dirty, _leftDown, _rightDown;
     private (bool manual, bool decision, bool takeover) _lastJobs;
     private (bool, bool, bool) VisibleJobs => (_combatPanel.ManualBusy,
-        _combatPanel.Running(_run,_floor,0), _combatPanel.Running(_run,_floor,_startChoice));
+        _combatPanel.Running(RunChoice.FilePath(_run),_floor,0,_useAiow), _combatPanel.Running(RunChoice.FilePath(_run),_floor,_startChoice,_useAiow));
     private int _floor, _round = 1, _first = 1;
     private string? _run, _handId;
     private readonly Dictionary<(string path,int floor,int start),JsonElement> _resultsAB = new();
@@ -55,26 +55,34 @@ internal sealed partial class ReviewView
         _runTitle=TextCell(tabs,"",15,Muted);
         MountOverview(tabs,side);
         _sideSwitch=Pick(tabs,"对局列表",ToggleRunList);
-        _combatPanel.Finished += ReceiveCombat;
+        _combatPanel.Finished += (run, floor, start, result, error) =>
+            ReceiveCombat(run, floor, start, result, error);
+        _combatPanel.AiowFinished += (run, floor, start, result, error) =>
+            ReceiveCombat(run, floor, start, result, error, aiow: true);
     }
-    private void ReceiveCombat(string run,int floor,int start,JsonElement result,string error)
+    private void ReceiveCombat(string run,int floor,int start,JsonElement result,string error,bool aiow=false)
     {
-        var key=(run,floor,start);
-        if(run!=_analysisRun?.Path || _pendingAnalysis!=null) return;
+        if (_analysisRun is not { } owner || owner.Path != run || owner.Aiow != aiow || _pendingAnalysis != null)
+            return;
+        if (error.Length == 0 && _analysisPreview?.BattleModelHash is { Length: > 0 } expected &&
+            Field(result, "modelHash").ToString() != expected)
+            error = "当前战斗模型与原报告不符，请重新生成这份报告。";
+        var key=(owner.Key,floor,start);
         if(error.Length!=0) _errorsAB[key]=error;
         else { _errorsAB.Remove(key); _resultsAB[key]=result; }
         _queueDirty=true;
-        if (run == _reviewedRun) _dirty=true;
+        if (owner.Key == _reviewedRun) _dirty=true;
     }
     private void SwitchLab(Tab tab,ref string? selection)
     {
         bool next = tab is Tab.Battles;
         bool changed = _run != _reviewedRun;
         if(changed || !next) CloseInventory();
-        if(changed) {
-            _run=_reviewedRun; _floor=0; _round=_first=_startChoice=1; _handId=null;
+        if (changed && RunChoice.FilePath(_run) != RunChoice.FilePath(_reviewedRun)) {
+            _floor=0; _round=_first=_startChoice=1; _handId=null;
             _showSide=_collapsed=false; _expanded=_reveal=true; _order=SortBy.Floor;
         }
+        _run = _reviewedRun;
         if(!changed && next && !InLab && _points.FirstOrDefault(p=>p.Id==_positionId) is { } pos &&
             (pos.ReviewKind=="fight" || pos.Combat))
         {
@@ -142,8 +150,7 @@ internal sealed partial class ReviewView
     }
     private void RequestLab(int start)
     {
-        if (_combatPanel.ManualBusy || ViewingOtherRun || _analysisBlocked || _browseRead != null ||
-            _report == null || _run == null || SelectedRun is not { } run || run.Path != _run) return;
+        if (!CanRequestBattle || _report == null || _run == null || SelectedRun is not { } run || run.Key != _run) return;
         if (_analysisRun == null)
         {
             _analysisRun = run;
@@ -151,7 +158,8 @@ internal sealed partial class ReviewView
             UpdateActions();
         }
         _errorsAB.Remove((_run,_floor,start));
-        _combatPanel.Request(_run,_floor,start,legacy: _report?.Legacy == true);
+        _combatPanel.Request(run.Path,_floor,start,legacy: _report.Legacy,aiow: _useAiow,
+            modelHash: _report.BattleModelHash);
         _dirty=true;
     }
     private void RenderLab()
@@ -179,7 +187,8 @@ internal sealed partial class ReviewView
         int at=Array.FindIndex(floors,p=>p.Floor==_floor);
         if(at<0){ at=0; ResetBattle(floors[0].Floor); _dirty=false; }
         // Keep counter-only observations in the report, off the manual hand cursor.
-        _hands=battleRows.Where(p=>p.Floor==_floor && p.Observation!="relic_counter").ToArray();
+        var recordedHands=battleRows.Where(p=>p.Floor==_floor && p.Observation!="relic_counter").ToArray();
+        _hands=recordedHands;
         var diff=Result(0); var replay=Result(_first);
         var collected=_hands.Select(h=>h.Round).Concat(Many(diff,"turns").Select(t=>Num(t,"turn")??0)).Where(t=>t>0).ToList();
         if(collected.Count==0) collected.AddRange(Enumerable.Range(1,Math.Clamp(floors[at].Node.Round,1,500)));
@@ -191,14 +200,14 @@ internal sealed partial class ReviewView
             _handId=_hands.FirstOrDefault(h=>Math.Max(1,h.Round)==_round)?.Id;
         // A turn simulated beyond the last real hand is never a practice start.
         var model = ReadModelStep();
-        if (model == null && Current is { } hand && !MissingLegacyCombat(_floor))
-            _practiceBar.ShowForPoint(_run, hand, isCombat: true, isCombatStepTab: true);
+        if (model == null && recordedHands.FirstOrDefault(h=>h.Id==_handId) is { } hand && !MissingLegacyCombat(_floor))
+            _practiceBar.ShowForPoint(RunChoice.FilePath(_run), hand, isCombat: true, isCombatStepTab: true);
         Overview(floors,at);
         BattleHeader(floors,at);
         if(_combatPanel.ManualBusy && !ViewingOtherRun){
             var job=Row(_lab,8);
             _labStatus=TextCell(job,_combatPanel.Progress,16,Mark);
-            Pick(job,"停止",_combatPanel.Stop);
+            Pick(job,"停止",()=>{_combatPanel.Stop();_dirty=true;});
         }
         RenderBattleComparison(real,diff,replay,y,model);
     }
@@ -297,7 +306,7 @@ internal sealed partial class ReviewView
         foreach(string s in labels){
             var picked=chosen==s;
             string hint=s;
-            if(hand!=null && (ViewingModel || _report?.CacheFormat!=23)){
+            if(hand!=null && (_useAiow || ViewingModel || _report?.CacheFormat!=23)){
                 var lines=hand.Top.Where(o=>Clean(o.Label).Split(" → ")[0]==s)
                     .Select(RecommendationHint);
                 hint=string.Join("\n",new[]{s+(picked?(ViewingModel?"  ·  AI 已选":"  ·  实选牌名"):"")}.Concat(lines));
@@ -412,7 +421,7 @@ internal sealed partial class ReviewView
         var left=Sheet(split,model==null?"操作前的局面":model.Source+" · 操作前",titleColor,1.09f,
             h.Observation=="action_only" || stackBar ? null : bar=>InventoryBar(bar,h.Context?.Inventory));
         if(stackBar) InventoryBar(left,h.Context?.Inventory);
-        var right=Sheet(split,model==null?"实选与 AI 推荐":model.Source+"与备选",titleColor);
+        var right=Sheet(split,model==null?(_useAiow?"实选与 AIow 推荐":"实选与 AI 推荐"):model.Source+"与备选",titleColor);
         if(model is {HasContext:false}){
             TextCell(left,"旧版录制仅提供该手的遗物和牌堆，未保存 AI 操作前的局面。",16,Muted,wrap:true);
             TextCell(right,ActionOf(h),19,actionColor,wrap:true);
@@ -423,7 +432,7 @@ internal sealed partial class ReviewView
             TextCell(left,"仅有战斗操作记录，暂无可核实的操作前局面。",16,Muted,wrap:true);
             TextCell(right,ActionOf(h),19,Mark,wrap:true);
             var reason=h.ReplayStatus is "" or "正在核对实战操作" ? "本手没有推荐记录" : h.ReplayStatus;
-            TextCell(right,RecommendationProgress() ?? reason,15,Muted,wrap:true);
+            TextCell(right,_useAiow ? AiowStatus(h) : RecommendationProgress() ?? reason,15,Muted,wrap:true);
             return;
         }
         var head=Row(left,6);
@@ -502,10 +511,10 @@ internal sealed partial class ReviewView
     private void Recommendations(VBoxContainer right,Position h,bool model)
     {
         RuleAB(right);
-        bool summed=!model && _report?.CacheFormat==23;
+        bool summed=!_useAiow && !model && _report?.CacheFormat==23;
         if(summed || h.Top.Count==0){
-            var status=model ? null : RecommendationProgress();
-            if(status==null && summed && SelectedRun is {ReplayAvailable:false} run && run.Path==_reviewedRun)
+            var status=model ? null : _useAiow ? AiowStatus(h) : RecommendationProgress();
+            if(status==null && summed && SelectedRun is {ReplayAvailable:false} run && run.Key==_reviewedRun)
                 status="缺少录制数据，无法计算";
             TextCell(right,status ?? "本手没有推荐记录",15,Muted,wrap:true);
             return;
@@ -515,7 +524,7 @@ internal sealed partial class ReviewView
         var sorted=h.Top.OrderByDescending(o=>o.Prob).ToList();
         for(int i=0;i<sorted.Count;i++){
             var op=sorted[i];var row=Row(right,4);
-            bool first=model ? op.Ai : i==0 && op.Prob.HasValue;
+            bool first=model || _useAiow ? op.Ai : i==0 && op.Prob.HasValue;
             var textColor=op.Played?Mark:Ink;
             var barColor=first?AiPurple:op.Played?Gold:Muted;
             var hint=RecommendationHint(op);

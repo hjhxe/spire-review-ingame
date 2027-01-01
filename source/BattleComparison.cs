@@ -29,19 +29,20 @@ internal sealed partial class ReviewView
         }
         Symbol(stats, "hp", Red, "战斗血量");
         MetricLabel($"实战  {Number(f.Start)} → {Number(f.End)}", ResultBlue);
-        MetricLabel("AI 整场  " + (f.Ai.HasValue ? Number(f.Ai) : f.State), AiPurple);
+        MetricLabel((_useAiow ? "AIow 整场  " : "AI 整场  ") + (f.Ai.HasValue ? Number(f.Ai) : f.State), AiPurple);
         MetricLabel("血量差  " + Signed(f.Gap, ""), Tint(f.Gap));
-        MetricLabel($"胜率  {Percent(f.Node.ReviewBefore)} → {Percent(f.Node.Pwin)}", Ink);
-        MetricLabel(WinText(f.Win) + " 个百分点", Tint(f.Win));
+        MetricLabel($"胜率  {Percent(f.Before)} → {Percent(f.After)}", Ink);
+        if (f.Win != null || !_useAiow) MetricLabel(WinText(f.Win) + " 个百分点", Tint(f.Win));
     }
 
     private void ComparisonControls(HBoxContainer line)
     {
         if (MissingLegacyCombat(_floor)) return;
-        if (Valid(Result(0)) || _combatPanel.Running(_run, _floor, 0)) return;
-        if (!_errorsAB.ContainsKey((_run!, _floor, 0))) return;
-        Pick(line, "重试分歧", () => RequestLab(0),
-            disabled: _combatPanel.ManualBusy || ViewingOtherRun || _browseRead != null, tip: "从每个实战回合初出发，独立模拟一回合");
+        if (Valid(Result(0)) || _combatPanel.Running(RunChoice.FilePath(_run), _floor, 0, _useAiow)) return;
+        bool failed = _errorsAB.ContainsKey((_run!, _floor, 0));
+        if (!failed && (!_useAiow || _combatPanel.ManualBusy)) return;
+        Pick(line, failed ? "重试分歧" : "计算决策", () => RequestLab(0),
+            disabled: !CanRequestBattle, tip: "从每个实战回合初出发，独立模拟一回合");
     }
 
     private void StartTakeover()
@@ -78,6 +79,8 @@ internal sealed partial class ReviewView
         foreach (int start in new[] { 0, _startChoice })
             if (_errorsAB.TryGetValue((_run!, _floor, start), out var error) && error != CombatReviewPanel.Stopped)
                 TextCell(_lab, (start == 0 ? "分歧分析 · " : $"T{start} 托管 · ") + error, 14, Red, wrap: true);
+        if (_useAiow && Field(Field(Result(1), "postCombat"), "error") is { ValueKind: JsonValueKind.String } issue)
+            TextCell(_lab, "AIow 战后估值不可用 · " + issue.GetString(), 14, Mark, wrap: true);
 
         var body = HandArea(_lab, y);
         if (_expanded)
@@ -103,12 +106,14 @@ internal sealed partial class ReviewView
     {
         if (_errorsAB.TryGetValue((_run!, _floor, start), out var error))
             return error == CombatReviewPanel.Stopped ? error : "计算失败，请重试";
-        if (_combatPanel.Running(_run, _floor, start)) return "正在计算…";
-        if (_combatPanel.Waiting(_run, _floor, start)) return WaitingForBattle;
+        if (_combatPanel.Running(RunChoice.FilePath(_run), _floor, start, _useAiow)) return "正在计算…";
+        if (_combatPanel.Waiting(RunChoice.FilePath(_run), _floor, start, _useAiow)) return WaitingForBattle;
         if (_browsePath == _run) return "正在读取已有结果…";
-        if (ViewingOtherRun) return "请先改为分析这局";
+        if (_report?.OldReplay == true) return "重放版本已变更，请重新生成报告";
+        if (ViewingOtherRun) return "请等待当前分析完成";
         if (InventoryError(_run).Length > 0) return "无法读取战斗录制";
         if (RecordedFor(_run) is { } recorded && !recorded.ContainsKey(_floor)) return "缺少录制数据，无法计算";
+        if (_useAiow) return RecommendationProgress() ?? "没有已保存的 AIow 结果";
         if (_queueRun != _run) return "";
         if (start == 0 ? !DecisionFloors.Contains(_floor) : start != 1 || !_jobs.Contains(_floor))
             return "";
@@ -209,9 +214,9 @@ internal sealed partial class ReviewView
         {
             var progress = Valid(Result(_startChoice)) ? "" : BattleProgress(_startChoice);
             if (progress.Length > 0) TextCell(continuous, progress, 14, Muted, wrap: true);
-            if (!_combatPanel.Running(_run, _floor, _startChoice) && !_combatPanel.Waiting(_run, _floor, _startChoice))
+            if (!_combatPanel.Running(RunChoice.FilePath(_run), _floor, _startChoice, _useAiow) && !_combatPanel.Waiting(RunChoice.FilePath(_run), _floor, _startChoice, _useAiow))
                 Pick(controls, progress == WaitingForBattle ? "优先计算" : "开始重打", StartTakeover,
-                    disabled: _combatPanel.ManualBusy || ViewingOtherRun || _browseRead != null, padding: 3,
+                    disabled: !CanRequestBattle, padding: 3,
                     tip: $"从第 {_startChoice} 回合初托管至战斗结束，优先使用已有结果");
             return;
         }

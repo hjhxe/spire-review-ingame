@@ -82,11 +82,11 @@ internal sealed partial class ReviewView
             // Prefer newer analysis for this run. Discard any pending read for
             // the page visited during practice without cancelling analysis.
             var report = (v._reviewedRun == _path ? v._report : null)
-                ?? (v._analysisRun?.Path == _path ? v._analysisPreview : null)
+                ?? (v._analysisRun?.Key == _path ? v._analysisPreview : null)
                 ?? v._saved.GetValueOrDefault(_path) ?? _report;
             v._readTask = null;
             v._readRun = null;
-            v._selectedRun = v._visibleRuns.FindIndex(run => run.Path == _path);
+            v._selectedRun = v._visibleRuns.FindIndex(run => run.Path == RunChoice.FilePath(_path));
             v.RevealRun();
 
             // Set both run identifiers and the tab before Display so SwitchLab

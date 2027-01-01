@@ -37,12 +37,17 @@ def _validate_span(action, phases):
 
 def _validated_frames(baseline, attempt, root, decoder):
     """Bind all committed inputs, including those sharing an Advisor observation."""
-    actions = attempt["actions"]
-    steps = baseline.get("stepFrames") or []
-    end = attempt.get("end") or {}
     gate = combat_replay.verify_baseline(baseline, attempt=attempt, frames_root=root, require_l3_match=False)
     if not gate["ok"]:
         raise ValueError(gate["error"])
+    return decode_verified_steps(baseline, attempt, decoder)
+
+
+def decode_verified_steps(baseline, attempt, decoder):
+    """Bind each step of an already verified player replay to its recorded action."""
+    actions = attempt["actions"]
+    steps = baseline.get("stepFrames") or []
+    end = attempt.get("end") or {}
     if (end.get("hp") is None or type(end.get("won")) is not bool
             or (baseline.get("finalSnapshot") or {}).get("hp") != end["hp"]
             or baseline.get("combatWon") is not end["won"]

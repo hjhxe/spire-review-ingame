@@ -139,13 +139,33 @@ def _estimate(observed, replay, steps, raw):
         combat_replay.cleanup_context(engine, game)
 
 
-def compare(run, floor, attempt, journal, baseline, takeover, observed):
+def _verified_end(run, floor, attempt, baseline):
     end = attempt.get("end") or {}
     if (not attempt.get("attempt") or attempt.get("floor") != floor
             or type(end.get("won")) is not bool or end["won"] is not baseline.get("combatWon")
             or end.get("hp") != (baseline.get("finalSnapshot") or {}).get("hp")
             or not end["won"] and not combat_actions.confirmed_death(run, {floor: [attempt]})):
         raise ValueError("实战结算未核实")
+
+
+def compare_aiow(run, floor, attempt, journal, baseline, takeover):
+    """Each reward was evaluated by the host while its game objects were still available."""
+    _verified_end(run, floor, attempt, baseline)
+    victory = _victory(run, floor, attempt, journal)
+
+    def estimate(replay):
+        if _reward(replay, floor, victory) is None:
+            return float(replay["combatWon"])
+        value = replay.get("aiowReward")
+        if type(value) not in (float, int) or not 0 <= value <= 1 or replay.get("aiowRewardError"):
+            raise ValueError(replay.get("aiowRewardError") or "AIow 未能核实战后估值。")
+        return value
+
+    return dict(attempt=attempt["attempt"], victory=victory, player=estimate(baseline), ai=estimate(takeover))
+
+
+def compare(run, floor, attempt, journal, baseline, takeover, observed):
+    _verified_end(run, floor, attempt, baseline)
     player = baseline.get("stepFrames") or []
     actions = [(t["turn"], a["row"]) for t in takeover["turns"] for a in t["actions"]]
     if (not player or not actions or not observed.valid or len(actions) != len(observed.frames)

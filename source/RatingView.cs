@@ -118,12 +118,12 @@ internal sealed partial class ReviewView
     private RatingState RatingStateFor(string path)
     {
         bool pending = _combat is { Pending: > 0 } || _luck is { Pending: > 0 };
-        bool analyzing = _analysisRun?.Path == path && _reportTask is { IsCompleted: false } && _pendingAnalysis == null;
+        bool analyzing = _analysisRun?.Key == path && _reportTask is { IsCompleted: false } && _pendingAnalysis == null;
         bool replaying = pending && _queueRun == path && !_paused &&
             (_scan is { IsCompleted: false } || _combatPanel.Running(path));
-        if (analyzing || replaying) return RatingState.Analyzing;
+        if (analyzing || replaying || (pending && _browsePath == path)) return RatingState.Analyzing;
 
-        return !HasCompletedReport(path) || pending || _pendingAnalysis?.Path == path
+        return !HasCompletedReport(path) || pending || _pendingAnalysis?.Key == path || _queuedReport?.Key == path
             ? RatingState.Unfinished : RatingState.Final;
     }
 
@@ -179,11 +179,13 @@ internal sealed partial class ReviewView
 
         (JsonElement, string?) Lookup(int floor)
         {
+            if (_report.OldReplay) return (default, "重放版本已变更，请重新生成报告");
             var key = (path, floor, 1);
             if (_errorsAB.ContainsKey(key)) return (default, "重放未核实");
             if (_resultsAB.TryGetValue(key, out var result)) return (result, null);
             if (InventoryError(path).Length > 0) return (default, "无法读取战斗录制");
             if (RecordedFor(path) is { } recorded && !recorded.ContainsKey(floor)) return (default, "缺少战斗录制");
+            if (_useAiow && RecordedFor(path) != null) return (default, "缺少已核实的 AIow 战斗结果");
             return default;
         }
     }

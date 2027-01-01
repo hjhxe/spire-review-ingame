@@ -660,7 +660,53 @@ def matching_player_action(index, turn, frame, raw, schema):
     return None
 
 
-def attach_model_steps(result, observations, engine, player_frames=None):
+def check_baseline_reply(result, aiow_config):
+    if aiow_config is not None and result.get("ok"):
+        import aiow
+        steps = result.get("stepFrames")
+        # An older host ignores the request entirely. A current host can
+        # return an explicit failure for one or even all captured positions.
+        if (not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps)
+                or not any(s.get("aiow") is not None or s.get("aiowError") for s in steps)):
+            raise RuntimeError(aiow.NO_REPLY)
+    return result
+
+
+def takeover_decision(dec, engine, game_id, inherited_prev, observations, aiow_config):
+    """Use exactly one decision source for the entire request, across both transports."""
+    raw = base64.b64decode(dec["frame"])
+    if aiow_config is not None:
+        import aiow
+        from spire.proto import parse_frame
+        if dec.get("step") != len(observations):
+            raise ValueError("AIow 重打操作顺序与重放引擎不符。")
+        res = aiow.validate_reply(dec.get("aiow"), parse_frame(raw).n_actions)
+    else:
+        res = engine.infer(req_id=len(observations) + 1, game=game_id, frame_bytes=raw,
+                           prev_action=int(dec.get("prevAction", -1)) if observations else inherited_prev,
+                           peek=False)
+    chosen = _pick_best_action(res)
+    observations.append((dec["step"], dec["turn"], chosen, raw, res.get("actions"), res.get("pwin")))
+    return {"action": chosen, "pwin": float(res.get("pwin") or 0.0), "prob": _action_prob(res, chosen)}
+
+
+def attach_step_context(action, frame, schema, vocab, names):
+    """Render the verified state immediately before the player's or AI's move."""
+    seats = frame.table(schema.Table.SEATS)
+    seat = seats[0] if len(seats) else None
+    action["inventory"] = review.combat_inventory(frame, schema, vocab, names, seat)
+    context = review.combat_context(frame, schema, vocab, names, seat)
+    if seat is not None and int(seat[schema.SeatCol.PRIVATE_VISIBLE]) == 1:
+        context.update(review.seat_context(frame, schema, vocab, names, seat))
+        context["stars"] = review.hand_stars(seat, schema)
+    action["before"] = dict(
+        hp=int(seat[schema.SeatCol.HP]) if seat is not None else None,
+        max_hp=int(seat[schema.SeatCol.MAX_HP]) if seat is not None else None,
+        context=context,
+    )
+
+
+def attach_model_steps(result, observations, engine, player_frames=None, aiow_config=None):
     """Keep each AI branch's own observations and policy output, after host confirmation."""
     if not result.get("ok"):
         return result
@@ -671,6 +717,11 @@ def attach_model_steps(result, observations, engine, player_frames=None):
     actions = [(turn["turn"], action) for turn in result["turns"] for action in turn["actions"]]
     if len(actions) != len(observations) or len(actions) != result["modelSteps"]:
         raise ValueError("AI 重打画面数与操作数不符")
+    if aiow_config is not None:
+        if not observations:
+            raise ValueError("AIow 未返回战斗开局画面。")
+        result["aiowOpeningDigest"] = hashlib.sha256(observations[0][3][64:]).hexdigest().upper()
+        result["aiowObservedSteps"] = len(observations)
     mod = review.search_game()
     names = review.game_choice_titles(mod.parent.parent) if mod else {}
     for index, ((turn, action), observation) in enumerate(zip(actions, observations)):
@@ -678,19 +729,8 @@ def attach_model_steps(result, observations, engine, player_frames=None):
         if (index, turn, action["row"]) != (step, observed_turn, chosen):
             raise ValueError("AI 重打画面与操作不符")
         frame = parse_frame(raw)
-        seats = frame.table(schema.Table.SEATS)
-        seat = seats[0] if len(seats) else None
         vocab = engine.model.vocab
-        action["inventory"] = review.combat_inventory(frame, schema, vocab, names, seat)
-        context = review.combat_context(frame, schema, vocab, names, seat)
-        if seat is not None and int(seat[schema.SeatCol.PRIVATE_VISIBLE]) == 1:
-            context.update(review.seat_context(frame, schema, vocab, names, seat))
-            context["stars"] = review.hand_stars(seat, schema)
-        action["before"] = dict(
-            hp=int(seat[schema.SeatCol.HP]) if seat is not None else None,
-            max_hp=int(seat[schema.SeatCol.MAX_HP]) if seat is not None else None,
-            context=context,
-        )
+        attach_step_context(action, frame, schema, vocab, names)
         # Keep the host's displayed precision. A missing estimate must not become a zero.
         if review.probability(pwin) is None:
             action["pwin"] = None
@@ -741,6 +781,7 @@ class CombatReplayClient:
         disabled_melted: list[dict] | None = None,
         flags: int = 134216475,
         capture_frames: bool = False,
+        aiow_config: dict | None = None,
     ) -> tuple[dict, float]:
         self.start()
         assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
@@ -754,6 +795,8 @@ class CombatReplayClient:
             "flags": flags,
             "captureFrames": bool(capture_frames),
         }
+        if aiow_config is not None:
+            req.update(aiow=aiow_config, captureFrames=True)
         t0 = time.perf_counter()
         self.proc.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
         self.proc.stdin.flush()
@@ -764,7 +807,8 @@ class CombatReplayClient:
                 raise RuntimeError(f"SpireHost combat-replay-serve exited unexpectedly: {err[-400:]}")
             if line.startswith("@combat-replay "):
                 dt_ms = (time.perf_counter() - t0) * 1000.0
-                return json.loads(line[len("@combat-replay "):]), dt_ms
+                result = json.loads(line[len("@combat-replay "):])
+                return check_baseline_reply(result, aiow_config), dt_ms
 
     def run_takeover(
         self,
@@ -783,6 +827,7 @@ class CombatReplayClient:
         player_frames=None,
         on_heartbeat=None,
         check_cancelled=None,
+        aiow_config: dict | None = None,
     ) -> tuple[dict, float]:
         """Run interactive model takeover (full combat or from turn T) with isolated inference context."""
         self.start()
@@ -799,10 +844,11 @@ class CombatReplayClient:
             "disabledMelted": disabled_melted or [],
             "flags": flags,
         }
+        if aiow_config is not None:
+            req["aiow"] = aiow_config
         # Fresh isolated game id guarantees independent PublicHistory, CycleBan, and UXGuard state.
         game_id = f"combat-takeover-{uuid.uuid4().hex[:12]}"
-        inherited_prev = install_context(engine, game_id, initial_context)
-        req_seq = 0
+        inherited_prev = install_context(engine, game_id, initial_context) if aiow_config is None else None
         observations = []
         t0 = time.perf_counter()
         self.proc.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
@@ -821,43 +867,31 @@ class CombatReplayClient:
                             pass
                     continue
                 if line.startswith("@combat-decision "):
-                    if check_cancelled is not None:
-                        try:
+                    try:
+                        if check_cancelled is not None:
                             check_cancelled()
-                        except BaseException:
-                            self.proc.stdin.write('{"cancel":true}\n')
-                            self.proc.stdin.flush()
-                            # Drain final @combat-replay line cleanly
-                            while True:
-                                tail = self.proc.stdout.readline()
-                                if not tail or tail.startswith("@combat-replay "):
-                                    break
-                            raise
-                    dec = json.loads(line[len("@combat-decision "):])
-                    raw = base64.b64decode(dec["frame"])
-                    prev_action = inherited_prev if req_seq == 0 else int(dec.get("prevAction", -1))
-                    req_seq += 1
-                    res = engine.infer(
-                        req_id=req_seq,
-                        game=game_id,
-                        frame_bytes=raw,
-                        prev_action=prev_action,
-                        peek=False,
-                    )
-                    chosen = _pick_best_action(res)
-                    observations.append((dec["step"], dec["turn"], chosen, raw, res.get("actions"), res.get("pwin")))
-                    pwin = float(res.get("pwin") or 0.0)
-                    prob = _action_prob(res, chosen)
-                    self.proc.stdin.write(json.dumps({"action": chosen, "pwin": pwin, "prob": prob}) + "\n")
+                        dec = json.loads(line[len("@combat-decision "):])
+                        reply = takeover_decision(dec, engine, game_id, inherited_prev, observations, aiow_config)
+                    except BaseException:
+                        self.proc.stdin.write('{"cancel":true}\n')
+                        self.proc.stdin.flush()
+                        # Drain final @combat-replay line cleanly.
+                        while True:
+                            tail = self.proc.stdout.readline()
+                            if not tail or tail.startswith("@combat-replay "):
+                                break
+                        raise
+                    self.proc.stdin.write(json.dumps(reply) + "\n")
                     self.proc.stdin.flush()
                     continue
                 if line.startswith("@combat-replay "):
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     result = json.loads(line[len("@combat-replay "):])
-                    return attach_model_steps(result, observations, engine, player_frames), dt_ms
+                    return attach_model_steps(result, observations, engine, player_frames, aiow_config), dt_ms
         finally:
             # Clean up isolated game tracker and UXGuard state inside AdvisorEngine
-            cleanup_context(engine, game_id)
+            if aiow_config is None:
+                cleanup_context(engine, game_id)
 
     def close(self):
         if self.proc is None:

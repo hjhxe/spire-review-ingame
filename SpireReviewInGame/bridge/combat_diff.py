@@ -215,6 +215,8 @@ def build_cache_identity(
 
 def cache_path_for(identity: dict, cache_dir: Path | None = None) -> Path:
     root = cache_dir or (review.OUTPUT / "combat-cache" / "journal-0150")
+    if identity.get("engine") == "aiow":
+        root = root / "aiow"
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return root / f"{digest}.json"
 
@@ -465,11 +467,12 @@ def analyze_combat_turns(
 def compare_verified_turns(
     save_path, recorded_actions, client, engine, baseline, base_ms, *,
     event_actions=None, event_choice_keys=None, disabled_melted=None, on_turn_done=None, check_cancelled=None,
-    replies=None,
+    replies=None, aiow_config=None,
 ):
     """Each simulated turn inherits the player's history, never the whole-fight AI history."""
     steps = baseline.get("stepFrames") or []
-    turn_contexts = combat_replay.build_turn_contexts(engine, steps)
+    # AIow observes each live game state in the host, including the recorded prefix.
+    turn_contexts = combat_replay.build_turn_contexts(engine, steps) if aiow_config is None else {}
     turn_engine = replies.turns(engine, steps) if replies is not None else None
     player_frames = combat_replay.player_frame_index(baseline.get("stepFrames"))
     turn_snaps_raw = baseline.get("turnStartSnapshots") or {}
@@ -497,7 +500,7 @@ def compare_verified_turns(
             p_ended = False
 
         turn_ctx = turn_contexts.get(t)
-        if t > 1 and turn_ctx is None:
+        if aiow_config is None and t > 1 and turn_ctx is None:
             raise RuntimeError(f"缺少第 {t} 回合推理上下文，无法执行逐回合对比。")
 
         res, dt_ms = client.run_takeover(
@@ -512,7 +515,11 @@ def compare_verified_turns(
             initial_context=turn_ctx,
             player_frames=player_frames,
             check_cancelled=check_cancelled,
+            **({"aiow_config": aiow_config} if aiow_config is not None else {}),
         )
+        if aiow_config is not None:
+            from aiow_steps import verify_branch
+            verify_branch(baseline, res, t)
         m_ended = bool(res.get("combatFinished")) and not bool(res.get("stoppedAtTurnLimit"))
         m_post = res.get("finalSnapshot") if m_ended else res.get("postTurnSnapshot")
         m_won = res.get("combatWon") if m_ended else None

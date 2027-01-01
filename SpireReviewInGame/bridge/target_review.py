@@ -38,7 +38,8 @@ def _inputs(run_path, run, recording, backend, character, replay, legacy, check)
     return {s.name: s for s in sessions}, entries
 
 
-def expand(run_path, mod, previous, source, progress, check, *, legacy, desktop=False, replay_dir=None):
+def expand(run_path, mod, previous, source, progress, check, *, legacy, desktop=False, replay_dir=None,
+           aiow_engine=None):
     if not previous or previous.get("room_replay_revision") != room_replay.REVISION:
         raise RuntimeError("请先完成本局初版分析。")
     pending = [p for p in previous["points"] if p.get("review_kind") == "choice"
@@ -51,8 +52,15 @@ def expand(run_path, mod, previous, source, progress, check, *, legacy, desktop=
         raise RuntimeError("缺少房间重放或模型，已保留初版。")
     recording = review.RecordingBackend(mod)
     character = review.char_key(run["players"][0]["character"])
-    backend = review.SpireNetBackend(mod, review.ADVISOR / "models")
-    replay = room_replay.RoomReplay(run, replay_dir, desktop)
+    if aiow_engine is not None:
+        import aiow_rooms
+        if legacy or previous.get("report_engine") != "aiow" or previous.get("report_model_hash") != aiow_engine.model_hash:
+            raise RuntimeError("AIow 版本与原报告不符，已保留初版。")
+        backend = aiow_rooms.RoomModel(mod, aiow_engine)
+        replay = aiow_rooms.RoomReplay(run, replay_dir, desktop)
+    else:
+        backend = review.SpireNetBackend(mod, review.ADVISOR / "models")
+        replay = room_replay.RoomReplay(run, replay_dir, desktop)
     replay.check_cancelled = check
     try:
         sessions, entries = _inputs(run_path, run, recording, backend, character, replay, legacy, check)

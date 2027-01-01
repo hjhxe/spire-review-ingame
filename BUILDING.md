@@ -22,6 +22,7 @@ git -C $upstream apply (Join-Path $PWD 'third_party/advisor-1.9.0-game-0.115.pat
 Copy-Item .\source\RelicEvidence.cs (Join-Path $upstream 'host/SpireHost.Search/')
 Copy-Item .\source\RoomCheckpointReplay.cs (Join-Path $upstream 'host/SpireHost.Search/')
 Copy-Item .\source\CombatCheckpointReplay.cs (Join-Path $upstream 'host/SpireHost.Search/')
+Copy-Item .\source\AiowCombat.cs (Join-Path $upstream 'host/SpireHost.Search/')
 python (Join-Path $upstream 'host/tools/prepare_game_dir.py') $game
 & (Join-Path $upstream 'host/make-publicized.ps1')
 dotnet build (Join-Path $upstream 'host/SpireHost/SpireHost.csproj') -c Release -p:DebugType=None -m:1 -nodeReuse:false -p:UseSharedCompilation=false
@@ -32,9 +33,11 @@ python .\tools\package_windows.py `
     --dotnet-runtime $runtime
 ```
 
-构建成功后，安装包位于 `dist/SpireReview-InGame-v0.15.2-dev.zip`，同目录生成对应的 `.zip.sha256` 校验文件。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
+构建成功后，安装包位于 `dist/SpireReview-InGame-v0.15.3-dev.zip`，同目录生成对应的 `.zip.sha256` 校验文件。构建依赖的游戏文件和词表留在本机，安装时从已有的游戏和 Advisor 准备。
 
 打包脚本会校验并收录 `SpireReviewInGame/legacy_0143`。此目录固定为 0.14.3-dev 提交 `013d6f187afd6af6efe48ac748b86eec388f5a99` 的 `SpireReviewInGame/bridge/*.py`，统一行尾并去除文件末尾多余的空行。两代分析器共用一份重放引擎。构建和运行时均无需检出旧分支。
+
+可选的 AIow 房间与战斗适配随 `SpireHost.Search` 编译。构建和打包均不需要 AIow，也不收录其 DLL、权重、校准文件或词表。实测需另备原版 0.1.1 模组。更新支持版本前核对内部方法、模型格式、动作对应及校准，用同一局分别生成两份报告，测试路线、房间备选、全部选牌、实战重放、从指定回合接手、逐回合对比以及两份报告的保存和重开。公开分发前另行确认适配用途的许可范围。
 
 ### 安装自检工具
 

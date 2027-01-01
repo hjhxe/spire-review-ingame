@@ -16,6 +16,7 @@ internal sealed class CombatScheduler : IDisposable
     private bool _retried;
 
     public event Action<string, int, int, JsonElement, string>? Finished;
+    public event Action<string, int, int, JsonElement, string>? AiowFinished;
     public string LimitReason => _limit switch
     {
         CombatCapacity.Limit.Memory => "内存不足",
@@ -43,6 +44,8 @@ internal sealed class CombatScheduler : IDisposable
         _capacity = capacity ?? new CombatCapacity();
         _primary.Finished += Publish;
         _second.Finished += Publish;
+        _primary.AiowFinished += PublishAiow;
+        _second.AiowFinished += PublishAiow;
         // No result is published for a lost transport. The normal queue will
         // pick up the unfinished work on the primary, whose errors remain visible.
         _second.AutomaticWorkerLost += reason =>
@@ -55,6 +58,11 @@ internal sealed class CombatScheduler : IDisposable
     private void Publish(string path, int floor, int start, JsonElement data, string error)
     {
         if (_path == path) Finished?.Invoke(path, floor, start, data, error);
+    }
+
+    private void PublishAiow(string path, int floor, int start, JsonElement data, string error)
+    {
+        if (_path == path) AiowFinished?.Invoke(path, floor, start, data, error);
     }
 
     private void ResetParallelism()
@@ -92,10 +100,10 @@ internal sealed class CombatScheduler : IDisposable
     public bool AutomaticDiff => _primary.AutomaticDiff || _second.AutomaticDiff;
     public bool AutomaticReplay => _primary.AutomaticReplay || _second.AutomaticReplay;
     public bool Running(string? path) => _primary.Running(path) || _second.Running(path);
-    public bool Running(string? path, int floor, int start) =>
-        _primary.Running(path, floor, start) || _second.Running(path, floor, start);
-    public bool Waiting(string? path, int floor, int start) =>
-        _primary.Waiting(path, floor, start) || _second.Waiting(path, floor, start);
+    public bool Running(string? path, int floor, int start, bool aiow = false) =>
+        _primary.Running(path, floor, start, aiow) || _second.Running(path, floor, start, aiow);
+    public bool Waiting(string? path, int floor, int start, bool aiow = false) =>
+        _primary.Waiting(path, floor, start, aiow) || _second.Waiting(path, floor, start, aiow);
     public bool CanSchedule => !ReadingCaches && !ManualBusy &&
         (!_primary.Busy || (AllowSecond && !_second.Busy));
     public string Progress => _second.ManualBusy || !_primary.Busy ? _second.Progress :
@@ -167,8 +175,10 @@ internal sealed class CombatScheduler : IDisposable
         return true;
     }
 
-    public void Request(string path, int floor, int start, bool automatic = false, bool legacy = false)
+    public void Request(string path, int floor, int start, bool automatic = false, bool legacy = false, bool aiow = false,
+        string? modelHash = null)
     {
+        if (aiow && (legacy || automatic)) throw new ArgumentException("AIow 仅支持新版录制的手动战斗分析。");
         if (string.IsNullOrEmpty(path) || floor <= 0 || ManualBusy) return;
         if (_path != path) DropOtherRun(path);
         if (automatic && !legacy)
@@ -184,7 +194,13 @@ internal sealed class CombatScheduler : IDisposable
             (_primary.Busy || _owners.GetValueOrDefault(floor) == _second))))
             target = _second;
         if (!legacy) _owners[floor] = target;
-        target.Request(path, floor, start, automatic, legacy);
+        target.Request(path, floor, start, automatic, legacy, aiow, modelHash);
+    }
+
+    public void StopAiow()
+    {
+        _primary.StopAiow();
+        _second.StopAiow();
     }
 
     public void Stop()

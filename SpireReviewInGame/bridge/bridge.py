@@ -30,6 +30,7 @@ def parse_command():
     parser.add_argument("--floor", type=int, default=0)
     parser.add_argument("--from-turn", type=int, default=1)
     parser.add_argument("--max-turns", type=int, default=0)
+    parser.add_argument("--engine", choices=("spirenet", "aiow"), default="spirenet")
     parser.add_argument("--kind", choices=("room", "combat"), default="room")
     parser.add_argument("--post-room", action="store_true")
     parser.add_argument("--open-shop", action="store_true")
@@ -118,6 +119,8 @@ def run_list(run_limit=0):
             unsupported = combat_actions.unsupported_run_reason(record)
             available = captured and room_replay.available(record) and not unsupported
             refresh = available and source.engine == recordings.CURRENT and _old_custom_report(record, source.saved)
+            aiow_saved = (source.engine == recordings.CURRENT and
+                          recordings.aiow_report(review.OUTPUT / "reports", recordings.report_name(path)) is not None)
             outcome = "abandoned" if record.get("was_abandoned") else "won" if record.get("win") else "lost"
             runs.append({
                 "path": str(path),
@@ -130,6 +133,8 @@ def run_list(run_limit=0):
                 "analysis_engine": source.engine,
                 "saved_bucket": source.bucket,
                 "saved_format": 0 if refresh else source.format,
+                "aiow_saved_bucket": recordings.AIOW_BUCKET if aiow_saved else "",
+                "aiow_saved_format": recordings.CURRENT_FORMAT if aiow_saved else 0,
                 "replay_available": available,
                 "unsupported_reason": unsupported or ("" if captured else recordings.UNKNOWN),
             })
@@ -161,18 +166,26 @@ def analyze_run(args, progress):
     source = getattr(args, "source", None)
     engine = source.engine if source else recordings.CURRENT
     legacy = engine == recordings.LEGACY
+    use_aiow = getattr(args, "engine", "spirenet") == "aiow"
+    if use_aiow and (engine != recordings.CURRENT or not source):
+        raise RuntimeError("AIow 报告需要已确认的 0.15 录制。")
 
     def output_path():
         path = saved_reports.path_for(args.run)
+        if use_aiow:
+            return path.parent.parent / recordings.AIOW_BUCKET / path.name
         return path.parent.parent / recordings.BUCKET[engine] / path.name if source else path
 
     destination = output_path()
-    previous = source.saved if source else saved_reports.load(destination)
+    if use_aiow:
+        previous = recordings.aiow_report(review.OUTPUT / "reports", destination.name)
+    else:
+        previous = source.saved if source else saved_reports.load(destination)
     if previous:
         previous = dict(previous, from_cache=True)
     old_weights = not legacy and previous is not None and previous.get("cache_format") == 23
     old_custom = not legacy and _old_custom_report(run, previous)
-    needs_replay = (not legacy and previous is not None and args.progressive
+    needs_replay = (not legacy and not use_aiow and previous is not None and args.progressive
                     and (old_weights or old_custom or previous.get("room_replay_revision") != room_replay.REVISION)
                     and room_replay.available(run))
     deep = getattr(args, "deep", None)
@@ -183,6 +196,23 @@ def analyze_run(args, progress):
     if previous is not None and not args.refresh and not needs_replay and not deep:
         progress("已读取本地分析…")
         return previous
+
+    adapter = None
+    if use_aiow:
+        import aiow
+        role = review.char_key((run.get("players") or [{}])[0].get("character"))
+        adapter = aiow.discover(review.search_game(), role)
+        if deep and (not previous or previous["report_model_hash"] != adapter.model_hash):
+            raise RuntimeError("本机 AIow 与已保存的报告不一致，不能追加分析。请先重新生成该报告。")
+
+    def identify(report):
+        result = dict(report, analysis_engine=engine)
+        if adapter is not None:
+            result.update(report_engine="aiow", report_model_hash=adapter.model_hash,
+                          report_run_hash=destination.stem)
+        elif not legacy:
+            result["report_engine"] = "spirenet"
+        return result
 
     if legacy:
         progress("旧版录制 · 使用 0.14.3 分析…")
@@ -215,7 +245,7 @@ def analyze_run(args, progress):
 
         def emit(report):
             if report is not previous:
-                report = dict(report, analysis_engine=engine)
+                report = identify(report)
             for attempt in range(4):
                 try:
                     review.write_json(args.preview, report, compact=True)
@@ -227,10 +257,11 @@ def analyze_run(args, progress):
 
         if previous is not None:
             emit(previous)
-        if deep == "*":
+        if deep == "*" or (deep and use_aiow):
             from target_review import expand
             data = expand(args.run, review.search_game(), previous, deep, progress, check_cancelled,
-                          legacy=legacy, desktop=getattr(args, "desktop_replay", False))
+                          legacy=legacy, desktop=getattr(args, "desktop_replay", False),
+                          **({"aiow_engine": adapter} if use_aiow else {}))
         elif deep:
             from progressive import deepen
             data = deepen(args.run, review.search_game(), previous, deep, progress, check_cancelled,
@@ -238,20 +269,30 @@ def analyze_run(args, progress):
         else:
             # Keep the saved result visible throughout an explicit refresh.
             options = {}
+            if use_aiow:
+                options["aiow_engine"] = adapter
             if not legacy and previous is None and getattr(args, "floor_preview", False):
                 options["floor_preview"] = True
             data = analyze(args.run, review.search_game(), emit if previous is None else lambda _: None,
                            priority, progress, desktop=getattr(args, "desktop_replay", False),
                            check_cancelled=check_cancelled, **options)
-    elif legacy:
+    elif legacy or use_aiow:
         from progressive import analyze
+        options = {"aiow_engine": adapter, "desktop": getattr(args, "desktop_replay", False)} if use_aiow else {}
         data = analyze(args.run, review.search_game(), lambda _: None, lambda: (0, ""), progress,
-                       check_cancelled=check_cancelled)
+                       check_cancelled=check_cancelled, **options)
     else:
         data = review.build_report(args.run, mod=review.search_game(), progress=progress)
 
     check_cancelled()
-    data["analysis_engine"] = engine
+    data = identify(data)
+    if use_aiow:
+        if aiow.discover(review.search_game(), role).model_hash != adapter.model_hash:
+            raise RuntimeError("分析期间 AIow 文件发生变化，本次报告未保存。")
+        if not recordings.aiow_decisions(data):
+            raise RuntimeError("AIow 报告中的估值来源无法核对，本次报告未保存。")
+        if not saved_reports.has_model_estimates(data) or data.get("replay_failure"):
+            raise RuntimeError("AIow 未能完成重放，本次报告未保存。" + str(data.get("replay_failure") or ""))
     if not saved_reports.has_model_estimates(data):
         if previous is not None:
             raise RuntimeError("本次未取得新的模型估值，已保留原分析。")
@@ -271,11 +312,23 @@ def analyze_run(args, progress):
                      or (not legacy and row.get("combat_seq") and row.get("pwin") is not None)}
         if verified.difference(available):
             raise RuntimeError("本次未能验证全部补算步骤，已保留先前保存的报告。")
+        if use_aiow:
+            def compared(report):
+                return {p["review_source"] for p in report["points"]
+                        if p.get("review_kind") in ("choice", "route") and review.complete_alternatives(p)}
+
+            if compared(previous) - compared(data):
+                raise RuntimeError("本次未能核对原报告中的全部备选，已保留先前保存的 AIow 报告。")
+    check_cancelled()
     try:
         if output_path() == destination:
             return saved_reports.save(destination, data)
+        if use_aiow:
+            raise RuntimeError("分析期间对局文件发生变化，本次 AIow 报告未保存。")
         data["warnings"].insert(0, "分析时对局文件发生变化，本次结果未保存。")
-    except OSError:
+    except OSError as exc:
+        if use_aiow:
+            raise RuntimeError("无法写入本地 AIow 报告。请检查磁盘空间和文件权限。") from exc
         data["warnings"].insert(0, "本次分析无法保存到本地。")
     return data
 
@@ -612,6 +665,12 @@ class CombatSession:
     def __init__(self, args, *, legacy=None):
         self.args = args
         self.legacy = legacy
+        self.use_aiow = getattr(args, "engine", "spirenet") == "aiow"
+        self.report_hash = getattr(args, "model_hash", None)
+        if self.report_hash is not None and (not self.use_aiow or not re.fullmatch("[a-f0-9]{64}", self.report_hash)):
+            raise ValueError("战斗模型与所选报告不符。")
+        if self.use_aiow and legacy:
+            raise ValueError("AIow 只支持 0.15 战斗录制。")
         self.api = legacy or sys.modules[__name__]
         self.mod = Path(__file__).resolve().parent.parent
         self.client = self.engine = self.resources = None
@@ -637,12 +696,26 @@ class CombatSession:
         recording = (self.legacy._load_combat_context(self.args.run, self.args.floor)
                      if self.legacy else _load_combat_recording(self.args.run))
         paths = self.api._resolve_combat_engine(self.mod)
-        ckpt, name, model_hash = self.api._resolve_model_ckpt(recording[0])
+        if self.use_aiow:
+            import aiow
+            role = review.char_key(recording[0]["players"][0]["character"])
+            # The report pins the model. Read its cache even after a workshop
+            # update or uninstall. A miss may only run the exact saved model.
+            if self.report_hash:
+                adapter = None
+                ckpt, name, model_hash = None, aiow.model_name(role), self.report_hash
+            else:
+                adapter = aiow.discover(review.search_game(), role)
+                ckpt, name, model_hash = adapter.root, adapter.name, adapter.model_hash
+        else:
+            ckpt, name, model_hash = self.api._resolve_model_ckpt(recording[0])
         run_hash = combat_diff.file_sha256(self.args.run)
         resources = (run_hash, ckpt, model_hash, paths, room_replay.REVISION)
         if self.resources != resources:
             self.close()
             self.resources = resources
+        if self.use_aiow and adapter is not None:
+            self.engine = adapter
         return recording, name
 
     def _fight(self, recording, floor):
@@ -655,17 +728,24 @@ class CombatSession:
         common = dict(run_hash=run_hash[:16], floor=floor, checkpoint_hash=checkpoint[:16],
                       action_prefix_hash=actions[:16], model_hash=model_hash, replay_revision=revision,
                       settlement=settlement[:16])
+        if self.use_aiow:
+            common.update(engine="aiow", attempt=attempt["attempt"])
         return attempt, save, common, (floor, attempt["attempt"], checkpoint, actions)
 
     @staticmethod
     def _identity(common, start, limit=0):
         fields = dict(common)
         settlement = fields.pop("settlement")
+        engine = fields.pop("engine", None)
+        attempt = fields.pop("attempt", None)
         identity = combat_diff.build_cache_identity(**fields, from_turn=start or 1,
                                                    max_turns=limit if start else 1,
                                                    mode="takeover" if start else "diff")
         if start == 1 and not limit:
-            identity.update(postCombat=1, settlement=settlement)
+            # Only AIow consumed transient relic fields in earlier reward inputs.
+            identity.update(postCombat=2 if engine == "aiow" else 1, settlement=settlement)
+        if engine == "aiow":
+            identity.update(engine=engine, adapterRevision=1, attempt=attempt, settlement=settlement)
         return identity
 
     @staticmethod
@@ -676,6 +756,12 @@ class CombatSession:
                 or result.get("floor") != identity["floor"] or result.get("mode") != identity["mode"]
                 or result.get("model") != model_name or result.get("modelHash") != identity["modelHash"]
                 or not isinstance(result.get("turns"), list)):
+            return None
+        if identity.get("engine") == "aiow":
+            from aiow_steps import valid_cached
+            if not valid_cached(result, identity["attempt"]):
+                return None
+        elif result.get("engine") == "aiow":
             return None
         if identity["mode"] == "takeover":
             if result.get("fromTurn") != identity["fromTurn"] or result.get("maxTurns") != identity["maxTurns"]:
@@ -711,7 +797,9 @@ class CombatSession:
         if raw is not None:
             self.baseline_bytes -= len(raw) + (replies.size if replies else 0)
         if raw is None or refresh:
-            if self.legacy:
+            # AIow needs the actual game objects before each action. A saved Advisor
+            # observation alone cannot be used to reconstruct AIow's encoder input.
+            if self.legacy or self.use_aiow:
                 baseline, ms = self.client.run_baseline(save, attempt["actions"], capture_frames=True, **options)
             else:
                 import combat_baseline
@@ -741,22 +829,34 @@ class CombatSession:
         self.baselines[key] = raw, replies
         self.baseline_bytes += size
 
-    def analyze(self, floor, start, progress, *, limit=0, refresh=False):
-        recording, model_name = self._inputs()
+    def analyze(self, floor, start, progress, *, limit=0, refresh=False, inputs=None, on_player=None):
+        recording, model_name = inputs or self._inputs()
         attempt, save, common, fight_key = self._fight(recording, floor)
         identity = self._identity(common, start, limit)
         if not refresh:
             cached = self._cached(identity, model_name)
-            if cached is not None:
+            # Reuse a successful simulation for display. A newly generated
+            # report must retry any incomplete player estimates.
+            if cached is not None and not (on_player and any(
+                    "estimateError" in hand for hand in cached.get("playerSteps", ()))):
                 progress("已读取本地战斗缓存…")
                 return cached
 
         self.check_cancelled()
-        if self.engine is None:
+        if self.use_aiow and self.report_hash:
+            import aiow
+            role = review.char_key(recording[0]["players"][0]["character"])
+            engine = aiow.discover(review.search_game(), role)
+            if engine.model_hash != self.report_hash:
+                raise RuntimeError("本机 AIow 已变化，无法为旧报告补算。请重新生成 AIow 报告。")
+            self.engine = engine
+        elif self.engine is None:
             progress("正在加载模型与战斗存档…")
             self.engine = self.api._load_advisor_engine(self.mod, self.resources[1], self.resources[2])
         options = dict(event_choice_keys=self.api._extract_event_choice_keys(recording[0], floor),
                        disabled_melted=self.api._extract_disabled_melted(save, attempt))
+        if self.use_aiow:
+            options["aiow_config"] = self.engine.aiow_config
         self.check_cancelled()
         if self.client is None:
             self.client = self.api._create_combat_client(self.args, *self.resources[3])
@@ -764,7 +864,15 @@ class CombatSession:
         baseline, ms, key, raw, pending = self._verified_baseline(fight_key, attempt, save, options, refresh)
         self.check_cancelled()
         replies = None
-        if not self.legacy and not refresh and not limit and start in (0, 1) and len(raw) < self.BASELINE_LIMIT:
+        if self.use_aiow:
+            import aiow_steps
+            player_steps = aiow_steps.player_steps(baseline, attempt, self.engine, self.check_cancelled)
+            # Both branches start from this same independently verified replay.
+            # Give the report its hands before either simulation can fail.
+            self._remember(key, raw, None)
+            if on_player is not None:
+                on_player(player_steps)
+        elif not self.legacy and not refresh and not limit and start in (0, 1) and len(raw) < self.BASELINE_LIMIT:
             import combat_inference
             if pending and pending.mode != identity["mode"] and pending.model == model_name:
                 replies, pending = pending, None
@@ -783,7 +891,7 @@ class CombatSession:
             payload.pop("turnStartSnapshots", None)
         else:
             initial = None
-            if start > 1:
+            if start > 1 and not self.use_aiow:
                 contexts = combat_replay.build_turn_contexts(self.engine, baseline.get("stepFrames") or [])
                 initial = contexts.get(start)
                 if initial is None:
@@ -793,7 +901,8 @@ class CombatSession:
             if replies is not None:
                 engine = replies.takeover(self.engine, attempt=attempt, steps=baseline.get("stepFrames"),
                                           model_hash=identity["modelHash"])
-            observed = post_combat.Observations(engine, model_name) if "postCombat" in identity else None
+            observed = (post_combat.Observations(engine, model_name)
+                        if not self.use_aiow and "postCombat" in identity else None)
             if not self.legacy:
                 options["player_frames"] = combat_replay.player_frame_index(baseline.get("stepFrames"))
             result, elapsed = self.client.run_takeover(
@@ -804,6 +913,8 @@ class CombatSession:
             )
             if not result.get("ok"):
                 raise RuntimeError(f"模型战斗接管失败：{result.get('error') or '未知错误'}")
+            if self.use_aiow:
+                aiow_steps.verify_branch(baseline, result, start)
             turns = result.get("turns") or []
             payload = dict(ok=True, fromTurn=start, maxTurns=limit, elapsedMs=round(elapsed, 1),
                            baselineMs=round(ms, 1), playerWon=bool(attempt.get("won")),
@@ -813,12 +924,16 @@ class CombatSession:
                            modelWon=result.get("combatWon"),
                            modelFinalHp=(result.get("finalSnapshot") or {}).get("hp"),
                            modelTurns=len(turns), modelSteps=int(result.get("modelSteps") or 0), turns=turns)
-            if observed is not None:
+            if "postCombat" in identity:
                 self.check_cancelled()
                 try:
-                    payload["postCombat"] = post_combat.compare(
-                        recording[0], floor, attempt, None if self.legacy else recording[1],
-                        baseline, result, observed)
+                    if self.use_aiow:
+                        payload["postCombat"] = post_combat.compare_aiow(
+                            recording[0], floor, attempt, recording[1], baseline, result)
+                    else:
+                        payload["postCombat"] = post_combat.compare(
+                            recording[0], floor, attempt, None if self.legacy else recording[1],
+                            baseline, result, observed)
                 except Exception as exc:
                     # A missing reward observation must not discard the verified replay itself.
                     payload["postCombat"] = {"error": str(exc) or type(exc).__name__}
@@ -827,9 +942,14 @@ class CombatSession:
         self.api._localize_combat_turns(payload["turns"], self.api._load_game_names(), baseline.get("turnStartSnapshots"))
         payload.update(mode=identity["mode"], floor=floor, model=model_name,
                        modelHash=identity["modelHash"], fromCache=False)
+        if self.use_aiow:
+            if player_steps[-1]["pwin"] is not None and post_combat.reusable(payload.get("postCombat")):
+                player_steps[-1]["afterPwin"] = payload["postCombat"]["player"]
+            payload.update(engine="aiow", attempt=attempt["attempt"], playerSteps=player_steps)
         self.check_cancelled()
         combat_diff.save_cached(identity, payload, status="completed")
-        self._remember(key, raw, pending)
+        if not self.use_aiow:
+            self._remember(key, raw, pending)
         return payload
 
 
@@ -880,6 +1000,10 @@ def verify_run(args):
 
 
 def main(parser, args):
+    if getattr(args, "engine", "spirenet") == "aiow" and (
+            args.task not in ("analyze", "combat-takeover", "combat-diff") or not args.source
+            or args.source.engine != recordings.CURRENT):
+        parser.error("AIow 报告只支持 0.15 录制。")
     combat_engine = sys.modules[__name__]
     if args.task in ("combat-takeover", "combat-diff") and args.source and args.source.engine == recordings.LEGACY:
         # Use the frozen checkpoint and frame rules as well as its replay client.

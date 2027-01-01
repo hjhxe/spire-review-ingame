@@ -9,9 +9,11 @@ using System.Threading.Tasks;
 namespace SpireReviewInGame;
 
 /// <summary>One serial request stream per battle worker. All process I/O runs off the UI thread.</summary>
-internal sealed class CombatWorker(string python, string bridge, string path) : IDisposable
+internal sealed class CombatWorker(string python, string bridge, string path, bool aiow = false, string? modelHash = null) : IDisposable
 {
     internal string RunPath => path;
+    internal bool Aiow => aiow;
+    internal string? ModelHash => modelHash;
     private readonly string _cancel = Path.Combine(Path.GetTempPath(), $"spire-review-{Guid.NewGuid():N}.cancel");
     private Process? _process;
     private Task<string>? _stderr;
@@ -33,6 +35,16 @@ internal sealed class CombatWorker(string python, string bridge, string path) : 
             "-B", "-X", "utf8", "-u", Path.Combine(Path.GetDirectoryName(bridge)!, "combat_worker.py"),
             "--run", path, "--desktop-replay", "--cancel", _cancel
         }) info.ArgumentList.Add(value);
+        if (Aiow)
+        {
+            info.ArgumentList.Add("--engine");
+            info.ArgumentList.Add("aiow");
+            if (ModelHash != null)
+            {
+                info.ArgumentList.Add("--model-hash");
+                info.ArgumentList.Add(ModelHash);
+            }
+        }
         var process = Process.Start(info) ?? throw new IOException("无法启动战斗复盘进程。");
         _stderr = process.StandardError.ReadToEndAsync();
         return process;
@@ -109,11 +121,20 @@ internal sealed class CombatWorker(string python, string bridge, string path) : 
         }
     }
 
-    private static bool Matches(JsonElement result, int floor, int start) =>
-        result.GetProperty("ok").GetBoolean() && result.GetProperty("floor").GetInt32() == floor &&
-        (start == 0 ? result.GetProperty("mode").GetString() == "diff" :
-            result.GetProperty("mode").GetString() == "takeover" &&
-            result.GetProperty("fromTurn").GetInt32() == start && result.GetProperty("maxTurns").GetInt32() == 0);
+    private bool Matches(JsonElement result, int floor, int start)
+    {
+        if (ModelHash != null && (!result.TryGetProperty("modelHash", out var digest) || !digest.ValueEquals(ModelHash)))
+            throw new InvalidDataException("战斗模型与原报告不符，已保留原报告。请重新生成这份报告后查看战斗模拟。");
+        return (Aiow ? result.TryGetProperty("engine", out var engine) && engine.ValueEquals("aiow") &&
+                result.GetProperty("modelHash").GetString() is { Length: > 0 } &&
+                result.GetProperty("attempt").GetString() is { Length: > 0 } &&
+                result.GetProperty("playerSteps").GetArrayLength() > 0 :
+                !result.TryGetProperty("engine", out var kind) || kind.ValueEquals("spirenet")) &&
+            result.GetProperty("ok").GetBoolean() && result.GetProperty("floor").GetInt32() == floor &&
+            (start == 0 ? result.GetProperty("mode").GetString() == "diff" :
+                result.GetProperty("mode").GetString() == "takeover" &&
+                result.GetProperty("fromTurn").GetInt32() == start && result.GetProperty("maxTurns").GetInt32() == 0);
+    }
 
     public void Dispose()
     {

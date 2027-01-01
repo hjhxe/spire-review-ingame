@@ -8,8 +8,8 @@ namespace SpireReviewInGame;
 [Flags]
 internal enum RunAchievements { None = 0, Decisions = 1, Combat = 2, BadLuck = 4, Comeback = 8 }
 
-// Decisions aggregate losses in percentage points. Combat aggregates scores
-// so an advantage in one fight can offset a disadvantage in another.
+// Decisions keep effective losses in percentage points until scoring.
+// Combat stores scores so one fight can offset another.
 internal sealed partial class RunRating
 {
     public const int CombatBaseline = 100;
@@ -65,13 +65,21 @@ internal sealed partial class RunRating
         return advantage > 0 ? 2 * CombatBaseline - lower : lower;
     }
 
-    private void Finish(bool combat)
+    private void FinishDecisions()
+    {
+        if (Count == 0) return;
+        // Mean of the lower score in every ordered pair, including self-pairs.
+        // From best to worst each score counts 1, 3, ..., 2n-1 times out of n².
+        double weighted = _values.Order().Select((loss, i) => (2.0 * i + 1) * Points(loss)).Sum();
+        Score = weighted / ((double)Count * Count);
+    }
+
+    private void FinishCombat()
     {
         if (Count == 0) return;
         int k = (Count + 9) / 10;
-        var worstFirst = (combat ? _values.Order() : _values.OrderDescending()).ToArray();
-        double weighted = 0.8 * worstFirst.Average() + 0.2 * worstFirst.Take(k).Average();
-        Score = combat ? weighted : Points(weighted);
+        var worstFirst = _values.Order().ToArray();
+        Score = 0.8 * worstFirst.Average() + 0.2 * worstFirst.Take(k).Average();
     }
 
     // Points carry the result frame. Read completion from the opening decision,
@@ -132,7 +140,7 @@ internal sealed partial class RunRating
             else
                 rating._values.Add(Effective(loss));
         }
-        rating.Finish(combat: false);
+        rating.FinishDecisions();
         return rating;
     }
 
@@ -185,7 +193,7 @@ internal sealed partial class RunRating
             else
                 rating._values.Add(CombatPoints(post.Player - post.Ai));
         }
-        rating.Finish(combat: true);
+        rating.FinishCombat();
         return rating;
     }
 

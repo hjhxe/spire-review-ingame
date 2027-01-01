@@ -5,6 +5,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
@@ -24,8 +25,23 @@ namespace SpireHost.Search;
 /// </summary>
 public static class CombatCheckpointReplay
 {
+    // Keep the original SpireNet wire format when the optional engine isn't used.
+    private static readonly JsonSerializerOptions Wire = new()
+    {
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver
+        {
+            Modifiers = { info =>
+            {
+                foreach (var property in info.Properties)
+                    if (property.Name is "aiow" or "aiowError" or "aiowReward" or "aiowRewardError")
+                        property.ShouldSerialize = (_, value) => value is not null;
+            } }
+        }
+    };
+
     public static int Serve(HostSession session)
     {
+        using var aiow = new AiowCombat();
         var melted = new RestoreMeltedRelics();
         session.Registry.SetLifecycle(melted);
         using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
@@ -35,8 +51,18 @@ public static class CombatCheckpointReplay
             try
             {
                 using var request = JsonDocument.Parse(line);
-                var response = HandleRequest(session, melted, request.RootElement, output);
-                output.WriteLine("@combat-replay " + JsonSerializer.Serialize(response));
+                bool useAiow = request.RootElement.TryGetProperty("aiow", out var spec);
+                if (useAiow) aiow.Prepare(spec);
+                object response;
+                try
+                {
+                    response = HandleRequest(session, melted, request.RootElement, output, useAiow ? aiow : null);
+                }
+                finally
+                {
+                    if (useAiow) aiow.EndEpisode();
+                }
+                output.WriteLine("@combat-replay " + JsonSerializer.Serialize(response, Wire));
             }
             catch (Exception exception)
             {
@@ -46,7 +72,7 @@ public static class CombatCheckpointReplay
         return 0;
     }
 
-    private static object HandleRequest(HostSession session, RestoreMeltedRelics melted, JsonElement data, TextWriter output)
+    private static object HandleRequest(HostSession session, RestoreMeltedRelics melted, JsonElement data, TextWriter output, AiowCombat? aiow)
     {
         var source = data.GetProperty("save").GetString()!;
         var mode = data.TryGetProperty("mode", out var modeEl) ? (modeEl.GetString() ?? "baseline") : "baseline";
@@ -67,7 +93,7 @@ public static class CombatCheckpointReplay
         if (mode == "baseline")
         {
             bool captureFrames = data.TryGetProperty("captureFrames", out var cfEl) && cfEl.ValueKind == JsonValueKind.True;
-            return RunBaseline(session, melted, source, flags, eventActions, eventChoiceKeys, recordedActions, captureFrames);
+            return RunBaseline(session, melted, source, flags, eventActions, eventChoiceKeys, recordedActions, captureFrames, aiow);
         }
 
         if (mode == "takeover")
@@ -75,25 +101,75 @@ public static class CombatCheckpointReplay
             int fromTurn = data.TryGetProperty("fromTurn", out var ftEl) ? ftEl.GetInt32() : 1;
             int maxTurns = data.TryGetProperty("maxTurns", out var mtEl) ? mtEl.GetInt32() : 0;
             int maxSteps = data.TryGetProperty("maxSteps", out var msEl) ? msEl.GetInt32() : 250;
-            return RunTakeover(session, melted, source, flags, eventActions, eventChoiceKeys, recordedActions, fromTurn, maxTurns, maxSteps, output);
+            return RunTakeover(session, melted, source, flags, eventActions, eventChoiceKeys, recordedActions, fromTurn, maxTurns, maxSteps, output, aiow);
         }
 
         return new { ok = false, error = $"unsupported combat replay mode: {mode}" };
     }
 
-    // The first post-combat decision is the only admissible observation.
-    // Failing to encode it must not invalidate a verified action sequence.
-    private static string? RewardFrame(ObsEncoder encoder, Decision decision, int step)
+    // The player supplies every move. Capture failures and model failures
+    // belong to one observation only. An AI takeover still needs a legal move.
+    private sealed record StepFrame(int turn, int step, long seq, int substep, string phase, int action, string frame)
     {
-        if (decision.Kind != DecisionKind.Reward) return null;
+        internal AiowCombat.CombatInput? Input;
+        public AiowCombat.Prediction? aiow { get; set; }
+        public string? aiowError { get; set; }
+    }
+
+    private static AiowCombat.Prediction? Predict(AiowCombat? aiow, Decision decision, int turn, ref string? error)
+    {
+        try { return aiow?.Predict(decision); }
+        catch (Exception ex)
+        {
+            error = $"AIow 第 {turn} 回合计算失败。{ex.GetBaseException().Message}";
+            throw new PolicyStopException(error);
+        }
+    }
+
+    private static (float?, string?) EstimateReward(AiowCombat aiow, Decision decision)
+    {
+        try { return (aiow.Reward(decision), null); }
+        catch (Exception ex) { return (null, $"AIow 战后估值失败。{ex.GetBaseException().Message}"); }
+    }
+
+    // Match a finished-room load on both branches. Let the game's save format
+    // distinguish persistent relic state from per-turn and per-combat fields.
+    // Only the first, unclaimed reward observation sees the detached copies.
+    private static (string?, float?, string?) CaptureReward(
+        ObsEncoder encoder, Decision decision, int step, AiowCombat? aiow)
+    {
+        if (decision.Kind != DecisionKind.Reward) return default;
+        var player = decision.Episode.Run.Players[0];
+        var relics = player._relics;
+        var original = relics.ToArray();
         try
         {
+            var evidence = RelicEvidence.Capture(player);
+            if (evidence == null) return default;
+            for (int i = 0; i < original.Length; i++)
+            {
+                var source = original[i];
+                var restored = RelicModel.FromSerializable(source.ToSerializable());
+                restored.Owner = player;
+                if (restored.StackCount != source.StackCount) restored.StackCount = source.StackCount;
+                if (restored.IsMelted != source.IsMelted) restored.IsMelted = source.IsMelted;
+                if (restored.Status != source.Status) restored.Status = source.Status;
+                relics[i] = restored; // No gain/loss hooks or changes to the real relics.
+            }
+            if (RelicEvidence.Capture(player)?.digest != evidence.digest) return default;
             encoder.EncodeDecision(decision, 1, step, 0);
-            return Convert.ToBase64String(encoder.Payload);
+            var frame = Convert.ToBase64String(encoder.Payload);
+            if (aiow == null) return (frame, null, null);
+            var (value, error) = EstimateReward(aiow, decision);
+            return (frame, value, error);
         }
         catch (Exception)
         {
-            return null; // The bridge reports the missing estimate separately.
+            return default; // Report a missing observation without losing verified actions.
+        }
+        finally
+        {
+            for (int i = 0; i < original.Length; i++) relics[i] = original[i];
         }
     }
 
@@ -105,7 +181,8 @@ public static class CombatCheckpointReplay
         int[] eventActions,
         string[] eventChoiceKeys,
         RecordedAction[] recordedActions,
-        bool captureFrames)
+        bool captureFrames,
+        AiowCombat? aiow)
     {
         var encoder = ObsRuntime.NewEncoder(ObsModule.Current);
         encoder.Options = EncoderOptions.FromResetFlags(flags, 0, -1);
@@ -126,10 +203,14 @@ public static class CombatCheckpointReplay
         var turnStartSnapshots = new Dictionary<int, object>();
         var stepMismatches = new List<string>();
         var frameDigests = new List<object>();
-        var stepFrames = new List<object>();
+        var stepFrames = new List<StepFrame>();
         var resolvedHostActions = new List<int>();
         object? finalSnapshot = null;
         string? openingDigest = null, rewardFrame = null;
+        float? aiowReward = null;
+        string? aiowRewardError = null;
+        AiowCombat.CombatInput? input = null;
+        string? captureError = null;
 
         // A queued potion can share the final CardSelect observation with the choice.
         // It still executes as its own matched action, with no intervening Advisor poll.
@@ -152,16 +233,9 @@ public static class CombatCheckpointReplay
                 RecordDigest(choice, choice.Serial - choice.CombatCards!.Length + (hostStep - choiceStartStep));
             if (captureFrames && encoder.Payload.Length > 0)
             {
-                stepFrames.Add(new
-                {
-                    turn,
-                    step = hostStep,
-                    seq = recordedActions[actIdx - 1].Seq,
-                    substep = hostStep - actionStartStep,
-                    phase,
-                    action = chosenAction,
-                    frame = Convert.ToBase64String(encoder.Payload),
-                });
+                stepFrames.Add(new StepFrame(turn, hostStep, recordedActions[actIdx - 1].Seq,
+                    hostStep - actionStartStep, phase, chosenAction, Convert.ToBase64String(encoder.Payload))
+                    { Input = input, aiowError = captureError });
             }
         }
 
@@ -187,7 +261,8 @@ public static class CombatCheckpointReplay
                 combatFinished = true;
                 combatWon = player.Creature.IsAlive;
                 finalSnapshot = CaptureSnapshot(player, null);
-                if (captureFrames) rewardFrame = RewardFrame(encoder, decision, hostStep);
+                if (captureFrames)
+                    (rewardFrame, aiowReward, aiowRewardError) = CaptureReward(encoder, decision, hostStep, aiow);
                 throw new PolicyStopException("combat_finished");
             }
 
@@ -238,6 +313,13 @@ public static class CombatCheckpointReplay
             {
                 if (pendingPotion is not null) pendingPotion.IsQueued = true;
                 encoder.EncodeDecision(decision, 1, hostStep, 0);
+                if (captureFrames && aiow != null)
+                {
+                    input = null;
+                    captureError = null;
+                    try { input = aiow.Capture(decision); }
+                    catch (Exception ex) { captureError = $"AIow 局面编码失败。{ex.GetBaseException().Message}"; }
+                }
                 if (captureFrames && hostStep == 0)
                     openingDigest ??= Convert.ToHexString(SHA256.HashData(encoder.Payload.Slice(64)));
             }
@@ -431,9 +513,20 @@ public static class CombatCheckpointReplay
                 error = $"unconsumed_choice_picks:{pendingChoiceItems.Count}";
         }
 
+        bool complete = error is null && combatStarted && combatFinished && stepMismatches.Count == 0;
+        if (complete && aiow != null)
+        {
+            foreach (var step in stepFrames)
+            {
+                if (step.Input is null) continue;
+                try { step.aiow = aiow.Predict(step.Input); }
+                catch (Exception ex) { step.aiowError = $"AIow 估值失败。{ex.GetBaseException().Message}"; }
+                finally { step.Input = null; }
+            }
+        }
         return new
         {
-            ok = error is null && combatStarted && combatFinished && stepMismatches.Count == 0,
+            ok = complete,
             mode = "baseline",
             error,
             combatStarted,
@@ -449,6 +542,8 @@ public static class CombatCheckpointReplay
             finalSnapshot,
             openingDigest,
             rewardFrame,
+            aiowReward,
+            aiowRewardError,
             frameDigests,
             stepFrames = captureFrames ? stepFrames : null,
             resolvedHostActions,
@@ -467,7 +562,8 @@ public static class CombatCheckpointReplay
         int fromTurn,
         int maxTurns,
         int maxSteps,
-        TextWriter output)
+        TextWriter output,
+        AiowCombat? aiow)
     {
         if (fromTurn < 1) fromTurn = 1;
         var encoder = ObsRuntime.NewEncoder(ObsModule.Current);
@@ -495,6 +591,8 @@ public static class CombatCheckpointReplay
         object? postTurnSnapshot = null;
         object? finalSnapshot = null;
         string? rewardFrame = null;
+        float? aiowReward = null;
+        string? aiowRewardError = null;
         var turnLogs = new Dictionary<int, List<object>>();
         var turnEndSnapshots = new Dictionary<int, object>();
         long lastHeartbeatTick = Environment.TickCount64;
@@ -519,7 +617,8 @@ public static class CombatCheckpointReplay
                 combatFinished = true;
                 combatWon = player.Creature.IsAlive;
                 finalSnapshot = CaptureSnapshot(player, null);
-                if (fromTurn == 1 && maxTurns == 0) rewardFrame = RewardFrame(encoder, decision, hostStep);
+                if (fromTurn == 1 && maxTurns == 0)
+                    (rewardFrame, aiowReward, aiowRewardError) = CaptureReward(encoder, decision, hostStep, aiow);
                 if (maxTurns > 0)
                     postTurnSnapshot = finalSnapshot;
                 throw new PolicyStopException("combat_finished");
@@ -664,6 +763,7 @@ public static class CombatCheckpointReplay
             }
 
             encoder.EncodeDecision(decision, 1, hostStep, 0);
+            var prediction = Predict(aiow, decision, curTurn, ref error);
             output.WriteLine("@combat-decision " + JsonSerializer.Serialize(new
             {
                 step = modelSteps,
@@ -671,7 +771,8 @@ public static class CombatCheckpointReplay
                 kind = (int)decision.Kind,
                 prevAction = prevModelAction,
                 frame = Convert.ToBase64String(encoder.Payload),
-            }));
+                aiow = prediction,
+            }, Wire));
 
             string? reply = Console.ReadLine();
             if (reply is null)
@@ -687,8 +788,22 @@ public static class CombatCheckpointReplay
                 throw new PolicyStopException(error);
             }
             int chosen = root.GetProperty("action").GetInt32();
-            double pwin = root.TryGetProperty("pwin", out var pwEl) && pwEl.ValueKind == JsonValueKind.Number ? pwEl.GetDouble() : 0.0;
-            double prob = root.TryGetProperty("prob", out var prEl) && prEl.ValueKind == JsonValueKind.Number ? prEl.GetDouble() : 0.0;
+            double pwin, prob;
+            if (prediction != null)
+            {
+                if (chosen != prediction.action)
+                {
+                    error = $"AIow 第 {curTurn} 回合回传操作与推荐不符。";
+                    throw new PolicyStopException(error);
+                }
+                pwin = prediction.pwin;
+                prob = prediction.actions.Single(a => a.row == chosen).prob;
+            }
+            else
+            {
+                pwin = root.TryGetProperty("pwin", out var pwEl) && pwEl.ValueKind == JsonValueKind.Number ? pwEl.GetDouble() : 0.0;
+                prob = root.TryGetProperty("prob", out var prEl) && prEl.ValueKind == JsonValueKind.Number ? prEl.GetDouble() : 0.0;
+            }
 
             if ((uint)chosen >= (uint)decision.Actions.Count)
             {
@@ -792,6 +907,8 @@ public static class CombatCheckpointReplay
             postTurnSnapshot,
             finalSnapshot,
             rewardFrame,
+            aiowReward,
+            aiowRewardError,
             turns = turnsList,
             abort = result.Abort?.Signature,
         };

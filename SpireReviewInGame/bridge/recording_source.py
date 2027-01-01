@@ -14,6 +14,7 @@ CURRENT = "0.15.0"
 UNKNOWN = "无法确认录制版本。缺少本局操作日志、旧版奖励记录或可核实的报告，当前版本无法复盘。"
 CURRENT_FORMAT = 24
 JOURNAL_BUCKET = "journal-0150"
+AIOW_BUCKET = f"{JOURNAL_BUCKET}/aiow/{CURRENT_FORMAT}"
 BUCKET = {LEGACY: "legacy-0143", CURRENT: f"{JOURNAL_BUCKET}/{CURRENT_FORMAT}"}
 # 0.14.3-dev, 013d6f187afd6af6efe48ac748b86eec388f5a99, bridge/*.py, normalized LF/EOF.
 FROZEN_HASH = "f47e240ce8adf08809e96aba5fb2d6e254f6f20844d95b9f1cee8bd6a89a5b48"
@@ -39,19 +40,37 @@ def report_name(path):
         return hashlib.file_digest(stream, "sha256").hexdigest() + ".json"
 
 
-def _read(path, formats):
+def _read(path, formats, engine="spirenet"):
     try:
         with path.open(encoding="utf-8-sig") as stream:
             data = json.load(stream)
     except (FileNotFoundError, ValueError, RecursionError):
         return None
-    if (isinstance(data, dict) and data.get("cache_format") in formats
+    if (isinstance(data, dict) and data.get("report_engine", "spirenet") == engine
+            and data.get("cache_format") in formats
             and isinstance(data.get("saved_at"), str) and data["saved_at"]
             and all(isinstance(data.get(k), list) for k in ("model", "decisions", "points", "warnings"))
             and any(isinstance(row, dict) and row.get("pwin") is not None
                     and row.get("model") not in (None, "", "Advisor 对局日志") for row in data["decisions"])):
         return data
     return None
+
+
+def aiow_report(reports, name):
+    data = _read(reports / AIOW_BUCKET / name, (CURRENT_FORMAT,), "aiow")
+    if not data or data.get("analysis_engine") != CURRENT or data.get("report_run_hash") != name[:-5]:
+        return None
+    return data if aiow_decisions(data) else None
+
+
+def aiow_decisions(data):
+    digest = data.get("report_model_hash")
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        return False
+    return not any(not isinstance(row, dict) or row.get("live_result")
+                   or (row.get("pwin") is not None or row.get("top"))
+                   and (row.get("model_hash") != digest or not str(row.get("model")).startswith("AIow "))
+                   for row in data["decisions"])
 
 
 @dataclass
@@ -122,6 +141,8 @@ class Index:
         shared = _read(reports / "battle-inventory" / name, (22, 23))
         if shared and shared["cache_format"] == 23:
             return Source(CURRENT, "battle-inventory", shared)
+        if (reports / AIOW_BUCKET / name).is_file() and aiow_report(reports, name):
+            return Source(CURRENT)
         if valid:
             if marker(self.root, seed, start).is_file():
                 return Source(CURRENT)

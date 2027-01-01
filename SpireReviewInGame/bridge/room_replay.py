@@ -183,6 +183,8 @@ def _choice_peek(backend, frame, key, serial, previous, expected, model, cache):
     timing = int(backend.schema.H.HOST_US) * 4
     digest = hashlib.sha256(payload[:timing] + payload[timing + 4:]).digest()
     identity = previous, digest, getattr(frame, "relic_digest", None)
+    if getattr(backend, "native_predictions", False) is True:
+        return identity, backend.read_prediction(frame)
     context = backend.engine.games.get(key)
     model_hash = backend.model_hash
     slot = key, serial, expected, model, model_hash, identity
@@ -255,9 +257,12 @@ class ReplayProcess:
         for line in stream:
             buffer.append(line.strip()[:300])
 
-    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None):
+    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None,
+                aiow_config=None):
         command = dict(save=str(file), actions=actions, flags=flags & 0xFFFFFFFF, fork=fork, seed=seed,
                        disabledMelted=disabled_melted, counterStates=counter_states, pageNumber=page_number)
+        if aiow_config is not None:
+            command["aiow"] = aiow_config
         return self._exchange(command)
 
     def reload_hash(self, encoded):
@@ -280,6 +285,7 @@ class ReplayProcess:
                     raise ValueError("无法核实读档自动保存的内容")
                 return response["reloadHash"]
             self.evidence = response.get("evidence")
+            self.prediction = {k: response.get(k) for k in ("aiow", "aiowError", "aiowAuto")} if "aiow" in command else {}
             return decode_response(response)
         except (OSError, Empty, EOFError, ValueError) as exc:
             self.failed = True
@@ -377,16 +383,20 @@ def trace_positions(frame, keys, schema, start=0):
 def next_trace_position(frame, trace, keys, schema, start, returns=()):
     matches = trace_positions(frame, keys, schema, start)
     position = next(matches, None)
+    # A later matching state cannot certify an intervening card selection.
+    if position is not None and any(trace[i][1].kind == schema.Kind.CARD_REWARD for i in range(start, position)):
+        return None
     if position is None or frame.kind != schema.Kind.REWARD:
         return position
-    # The UI can close and reopen the same reward screen without taking a reward.
-    # Follow its recorded action after any unlogged view changes on the same floor.
+    # A map overlay can close without a choice. Opening and skipping a card
+    # offer are real inputs even if the public reward list looks identical.
     floor = frame.gvals[schema.G.TOTAL_FLOOR]
     seats = frame.table(schema.Table.SEATS)
     for later in matches:
         cursor = position
         while cursor < later:
-            if cursor + 2 <= later and trace[cursor + 1][0] in returns:
+            if (cursor + 2 <= later and trace[cursor + 1][1].kind == schema.Kind.MAP
+                    and trace[cursor + 1][0] in returns):
                 cursor += 2
                 continue
             _, recorded, action = trace[cursor]
@@ -632,15 +642,19 @@ class RoomReplay:
     def _native(self, backend, file, actions, fork=-1, seed=0):
         self.check_cancelled()
         start = file if isinstance(file, ReplayStart) else ReplayStart(file, ())
-        payload = self.client.request(start.path, actions, int(backend.engine.model.reset_flags), fork, seed,
-                                      start.disabled_melted, start.counter_states, start.page_number)
+        native_model = getattr(backend, "native_predictions", False) is True
+        flags = backend.replay_flags if native_model else int(backend.engine.model.reset_flags)
+        payload = self.client.request(start.path, actions, flags, fork, seed,
+                                      start.disabled_melted, start.counter_states, start.page_number,
+                                      **({"aiow_config": backend.adapter.aiow_config} if native_model else {}))
         self.check_cancelled()
         if payload is DEATH:
             return DEATH if 0 <= fork < len(actions) else None
         if payload is None:
             return None
         from reward_actions import certified_frame
-        return certified_frame(backend.decode(payload), getattr(self.client, "evidence", None), backend)
+        frame = certified_frame(backend.decode(payload), getattr(self.client, "evidence", None), backend)
+        return backend.with_prediction(frame, self.client.prediction) if native_model else frame
 
     def _trace(self, backend, folder, entries, logs, floor):
         key = folder.name, floor
@@ -658,6 +672,30 @@ class RoomReplay:
             return []
         return trace[ids.get(start, -1) + 1:ids[end] + 1]
 
+    def _previous_act_files(self, journal, session, trace, s, act, floor):
+        # The first map precedes the next act's first save. Start at the
+        # previous act's rewards, before the closing overlay advances its counter.
+        room = None
+        stream = None
+        for serial, frame, _ in trace:
+            if room is None:
+                if frame.kind != s.Kind.REWARD:
+                    continue
+                room = int(frame.gvals[s.G.ACT_FLOOR])
+            key = session, serial
+            meta = journal.frames.get(key)
+            expected = act - 1 if serial == trace[-1][0] else act - 2
+            if (not meta or key in journal.synthetic or key in journal.blocked or key in journal.conflicts
+                    or not journal.active(meta) or (meta.get("act"), meta.get("floor")) != (expected, floor)
+                    or (frame.gvals[s.G.ACT_INDEX], frame.gvals[s.G.TOTAL_FLOOR]) != (expected, floor)
+                    or stream is not None and meta["stream"] != stream):
+                return []
+            stream = meta["stream"]
+        if room is None:
+            return []
+        return [path for index in (room, room + 1, room - 1)
+                for path in self.checkpoints.get((act - 1, index), ()) if "-finished-room-" in path.name]
+
     def _locate(self, backend, target, observed, folder, entries, logs):
         s = backend.schema
         floor = int(target.gvals[s.G.TOTAL_FLOOR])
@@ -666,11 +704,14 @@ class RoomReplay:
         if not trace or trace[-1][0] != observed["serial"]:
             return None
         keys = trace_keys(trace, s)
-        reward = observed["kind"] == "CARDREWARD"
+        native = getattr(backend, "native_predictions", False) is True
+        reward = observed["kind"] == "CARDREWARD" or (native and observed["kind"] in ("REWARD", "MAP"))
         # The game exposes both zero- and one-based room counters at different boundaries.
         files = [file for index in (room, room + 1, room - 1) for file in self.checkpoints[act, index]]
         journal = getattr(self.ledger, "journal", None)
         if journal is not None:
+            if native and act > 1 and room == 0 and target.kind == s.Kind.MAP and observed["kind"] == "MAP":
+                files.extend(self._previous_act_files(journal, folder.name, trace, s, act, floor))
             files = journal.checkpoints(files, (folder.name, observed["serial"]))
         files.sort(key=lambda file: reward != ("-finished-room-" in file.name))
         for path in files:
@@ -713,14 +754,24 @@ class RoomReplay:
         s = backend.schema
         journal = getattr(self.ledger, "journal", None)
         returns = review.reward_return_visits(trace, s)
-        if target is not None and exact_public_match(current, target, s):
+        # The segment ends at the requested observation. A repeated reward or
+        # card menu is only the target once we have played through that visit.
+        menus = (s.Kind.REWARD, s.Kind.CARD_REWARD)
+        shortcut = target is not None and target.kind not in menus
+        if shortcut and exact_public_match(current, target, s):
             return current, prefix
-        position = (next_trace_position(current, trace, keys, s, 0, returns) if current.kind == s.Kind.REWARD
+        position = (next_trace_position(current, trace, keys, s, 0, returns) if current.kind in menus
                     else max(trace_positions(current, keys, s), default=None))
         if position is None:
             return None
         while position < len(keys) - 1:
             action = trace[position][2]
+            following = trace[position + 1][1]
+            card_visit = ((current.kind == s.Kind.REWARD and following.kind == s.Kind.CARD_REWARD)
+                          or (current.kind == s.Kind.CARD_REWARD and following.kind == s.Kind.REWARD))
+            if card_visit and (not 0 <= action < current.n_actions
+                               or not exact_public_match(current, trace[position][1], s)):
+                return None
             if 0 <= action < current.n_actions:
                 options = [action]
             elif journal is not None and current.n_actions > 1:
@@ -733,7 +784,7 @@ class RoomReplay:
             matches = []
             for index in options:
                 frame = self._native(backend, file, [*prefix, index])
-                if frame is None:
+                if frame is None or (card_visit and not exact_public_match(frame, following, s)):
                     continue
                 next_position = next_trace_position(frame, trace, keys, s, position + 1, returns)
                 if next_position is not None:
@@ -743,7 +794,7 @@ class RoomReplay:
             position, index, frame = matches[0]
             prefix.append(index)
             current = frame
-            if target is not None and exact_public_match(current, target, s):
+            if shortcut and exact_public_match(current, target, s):
                 return current, prefix
             position = _committed_redraw(current, trace, position, s, journal, session)
         return current, prefix
@@ -786,7 +837,7 @@ class RoomReplay:
             observed["replay_status"] = "选择前的遗物状态或局面未与录像对齐，备选未估值"
             return []
         file, prefix = location
-        # The verified path skips abandoned previews. Never take the first click from the log.
+        # The prefix includes earlier card visits. Apply this particular committed choice once.
         actual_path = [*prefix, picked]
         actual = self._reach_recorded_result(backend, file, actual_path, following,
                                              folder, entries, logs, observed, serial)
@@ -798,7 +849,8 @@ class RoomReplay:
 
         titles = self.choice_titles(backend, before, legal, labels, names, vocab)
         key = f"{session}:native:{observed['serial']}"
-        backend.engine.games[key] = context
+        if getattr(backend, "native_predictions", False) is not True:
+            backend.engine.games[key] = context
         try:
             cache = {}
             _, real_eval = _choice_peek(backend, actual, key, serial, picked, expected, observed["model"], cache)
@@ -913,7 +965,8 @@ class RoomReplay:
                                     **details.get(index, {})))
             return sorted(choices, key=lambda item: item["win"] or 0, reverse=True)
         finally:
-            backend.engine.games.pop(key, None)
+            if getattr(backend, "native_predictions", False) is not True:
+                backend.engine.games.pop(key, None)
 
     def _reach_recorded_result(self, backend, file, prefix, following, folder, entries, logs, observed, serial):
         schema = backend.schema
@@ -924,7 +977,8 @@ class RoomReplay:
             frame = self._native(backend, file, prefix)
             if frame is None:
                 return None
-            if exact_public_match(frame, following, schema):
+            if (following.kind not in (schema.Kind.REWARD, schema.Kind.CARD_REWARD)
+                    and exact_public_match(frame, following, schema)):
                 return frame
             if keys and keys[-1][0] == public_key(following, schema) and next(trace_positions(frame, keys, schema), None) is not None:
                 reached = self._follow_trace(backend, file, prefix, frame, trace, keys, session=folder.name)
@@ -972,6 +1026,12 @@ class RoomReplay:
                 return None
             identity, result = _choice_peek(backend, frame, key, serial, actions[-1], expected, model, cache)
             trajectory.append(identity)
+            if getattr(backend, "native_predictions", False) is True and phase == "child":
+                forced = backend.forced_action(frame)
+                if forced is not None:
+                    actions.append(forced)
+                    completing_target = False
+                    continue
             if result.get("model") != model:
                 return None
             targets = single_target.options(frame, s) if len(trajectory) == 1 and inspect_menu else []

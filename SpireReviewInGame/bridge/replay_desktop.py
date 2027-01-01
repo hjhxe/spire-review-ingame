@@ -141,8 +141,12 @@ class DesktopReplay:
             raise RuntimeError(info.get("error") or "桌面重放程序未就绪")
         self.ready = True
 
-    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None):
-        return self._exchange([str(file), actions, flags, fork, seed, disabled_melted, counter_states, page_number])
+    def request(self, file, actions, flags, fork=-1, seed=0, disabled_melted=(), counter_states=(), page_number=None,
+                aiow_config=None):
+        args = [str(file), actions, flags, fork, seed, disabled_melted, counter_states, page_number]
+        if aiow_config is not None:
+            args.append(aiow_config)
+        return self._exchange(args)
 
     def reload_hash(self, encoded):
         return self._exchange({"reloadSource": encoded})
@@ -171,6 +175,7 @@ class DesktopReplay:
                     raise RuntimeError("桌面重放程序未返回存档校验结果")
                 return result["reloadHash"]
             self.evidence = result.get("evidence")
+            self.prediction = result.get("prediction") or {}
             return decode_response(result)
         except (EOFError, OSError, ValueError, RuntimeError) as exc:
             self._fail(str(exc))
@@ -256,13 +261,15 @@ def worker(job, directory, transport):
                         raise RuntimeError("读档校验请求缺少存档内容")
                     respond({"reloadHash": replay.reload_hash(encoded)})
                     continue
-                path, actions, flags, fork, seed, disabled_melted, counter_states, page_number = command
-                data = replay.request(Path(path), actions, flags, fork, seed, disabled_melted, counter_states, page_number)
+                path, actions, flags, fork, seed, disabled_melted, counter_states, page_number, *model = command
+                data = replay.request(Path(path), actions, flags, fork, seed, disabled_melted, counter_states, page_number,
+                                      *model)
             except RuntimeError as exc:
                 respond({"error": str(exc)})
                 return
             respond({"frame": base64.b64encode(data).decode("ascii") if isinstance(data, bytes) else None,
-                     "evidence": replay.evidence, "death": data is DEATH})
+                     "evidence": replay.evidence, "death": data is DEATH,
+                     **({"prediction": replay.prediction} if model else {})})
     except (OSError, EOFError):
         return
     finally:

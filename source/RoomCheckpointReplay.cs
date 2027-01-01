@@ -20,6 +20,7 @@ public static class RoomCheckpointReplay
     public static int Serve(HostSession session)
     {
         var melted = new RestoreMeltedRelics();
+        using var model = new AiowCombat();
         session.Registry.SetLifecycle(melted);
         using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
         string? line;
@@ -51,6 +52,11 @@ public static class RoomCheckpointReplay
                 var fork = data.GetProperty("fork").GetInt32();
                 var seed = data.GetProperty("seed").GetUInt64();
                 var flags = data.GetProperty("flags").GetInt32();
+                bool useAiow = data.TryGetProperty("aiow", out var modelSpec);
+                if (useAiow) model.Prepare(modelSpec);
+                AiowCombat.RoomPrediction? aiow = null;
+                string? aiowError = null;
+                int? aiowAuto = null;
                 var encoder = ObsRuntime.NewEncoder(ObsModule.Current);
                 encoder.Options = EncoderOptions.FromResetFlags(flags, 0, -1);
                 int step = 0;
@@ -97,6 +103,20 @@ public static class RoomCheckpointReplay
                         frame = encoder.Payload.ToArray();
                         if (frame[64 + 19 * 4] == 0 && decision.Episode.Run.Players.Count == 1)
                             evidence = RelicEvidence.Capture(decision.Episode.Run.Players[0]);
+                        if (useAiow)
+                        {
+                            try
+                            {
+                                if (AutomaticRow(decision) is int row)
+                                {
+                                    model.CheckState(decision);
+                                    aiowAuto = row;
+                                    aiowError = "AIow 自动继续，此步骤无独立估值。";
+                                }
+                                else aiow = model.Room(decision);
+                            }
+                            catch (Exception ex) { aiowError = $"AIow 房间估值失败。{ex.GetBaseException().Message}"; }
+                        }
                         throw new PolicyStopException("captured room decision");
                     }
                     if (step == fork)
@@ -121,12 +141,15 @@ public static class RoomCheckpointReplay
                         error = "recorded action is unavailable";
                         throw new PolicyStopException(error);
                     }
+                    if (useAiow) model.ObserveAccepted(decision, action);
                     return action;
                 });
                 var spec = EpisodeSpec.ForReviewCheckpoint(File.ReadAllText(source));
                 var options = new EpisodeOptions { AutoSingle = false, AutoGold = false, AllowAbandon = false,
                     MaxPolicyDecisions = prefix.Length + 2 };
-                var result = session.RunEpisode(spec, policy, options);
+                EpisodeResult result;
+                try { result = session.RunEpisode(spec, policy, options); }
+                finally { if (useAiow) model.EndEpisode(); }
                 // Only an executed branch with a confirmed single-player death is a scored terminal.
                 // A missing observation can also mean an abort, truncation or an incomplete prefix.
                 bool death = frame is null && error is null && fork >= 0 && fork < prefix.Length
@@ -134,7 +157,11 @@ public static class RoomCheckpointReplay
                     && result.Abort is null && result.FinalHps is [<= 0];
                 if (frame is null && !death)
                     error ??= result.Abort?.Signature ?? "run ended before next decision";
-                Respond(output, frame, error, evidence, death);
+                if (!useAiow || frame is null)
+                    Respond(output, frame, error, evidence, death);
+                else
+                    output.WriteLine("@room-replay " + JsonSerializer.Serialize(new
+                        { frame, error, evidence, death, aiow, aiowError, aiowAuto }));
             }
             catch (Exception exception)
             {
@@ -148,6 +175,25 @@ public static class RoomCheckpointReplay
         bool death = false)
     {
         output.WriteLine("@room-replay " + JsonSerializer.Serialize(new { frame, error, evidence, death }));
+    }
+
+    // The live AI advances some screens without a policy request. Identify
+    // the only menu action separately from optional belt actions. Do not
+    // supply this as a prediction or apply it to the recorded player line.
+    private static int? AutomaticRow(Decision decision)
+    {
+        if (decision.Context is CardSelectContext picker && picker.Picked.Count > 0 &&
+            picker.Picked.Count == picker.MaxSelect && decision.Actions.All(a => a.Verb is Verb.ConfirmSelection or Verb.Cancel))
+        {
+            int confirm = decision.Actions.FindIndex(a => a.Verb == Verb.ConfirmSelection);
+            return confirm >= 0 ? confirm : null;
+        }
+        if (decision.Kind is not (DecisionKind.Rest or DecisionKind.Treasure) &&
+            decision.Context is not EventContext { Finished: true })
+            return null;
+        int row = decision.Actions.FindIndex(a => a.Verb is Verb.Proceed or Verb.OpenChest);
+        return row >= 0 && decision.Actions.Count(a => a.Verb is not (Verb.DiscardPotion or Verb.UsePotion)) == 1
+            ? row : null;
     }
 
     private sealed record MeltedSlot(int pos, string id);

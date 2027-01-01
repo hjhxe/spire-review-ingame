@@ -963,7 +963,8 @@ def hand_stars(seat, schema):
 
 
 def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=None, defer=False, replay=None,
-                ledger=None, ledger_vocab=None, route_picks=None, prepared=None, preview_menus=None):
+                ledger=None, ledger_vocab=None, route_picks=None, prepared=None, preview_menus=None,
+                recorded_estimates=True):
     from combat_ledger import observed_input
     from choice_flow import resolve_choices
     from route_branches import landing_action, route_choices
@@ -971,6 +972,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
     game_dir = backend.mod.parent.parent if getattr(backend, "mod", None) else None
     names = game_choice_titles(game_dir) if game_dir else {}
     tracker = tracker or folder.name
+    native = backend.room_prediction if getattr(backend, "native_predictions", False) is True else None
+    recorded_estimates = recorded_estimates and native is None
     if entries or prepared:
         schema = backend.schema
         records = prepared or list(recorded_decisions(folder, entries, backend, logs, errors,
@@ -1030,25 +1033,30 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
             if plan is not None and game[schema.G.IN_COMBAT] and kind == "CARDSELECT" and frame.n_actions > 1:
                 automatic = False
             try:
-                if hasattr(backend, "recorded_result") and (plan is None or (folder.name, serial) not in plan.synthetic):
-                    live = backend.recorded_result(folder, frame, tracker, serial, previous, peek, expected)
-                result = live or backend.evaluate(frame, payload, tracker, serial, previous, peek, expected)
+                if native:
+                    result = native(frame, serial, kind, replay, folder, entries, logs)
+                else:
+                    if recorded_estimates and hasattr(backend, "recorded_result") and (
+                            plan is None or (folder.name, serial) not in plan.synthetic):
+                        live = backend.recorded_result(folder, frame, tracker, serial, previous, peek, expected)
+                    result = live or backend.evaluate(frame, payload, tracker, serial, previous, peek, expected)
             except Exception as exc:
-                result = {}
+                result = {"reason": str(exc)} if native else {}
                 if len(errors) < 3:
                     errors.append(f"有画面未取得模型估值（{type(exc).__name__}: {exc}）。")
             if result.get("notes") and len(errors) < 3:
                 errors.append(str(result["notes"]))
             pwin = probability(result.get("pwin"))
             model = result.get("model") or ("外部估值" if pwin is not None else "")
-            if pwin is None:
+            if pwin is None and recorded_estimates:
                 pwin = probability(actual.get("pwin"))
                 if pwin is not None:
                     model = RECORDED_MODEL
             vocab = backend.vocab()
             prior_labels = {item["row"]: translate_label(game_dir, item.get("label"))
                             for item in actual.get("top3", []) if "row" in item}
-            alternatives = [] if automatic else result.get("actions") or actual.get("top3", [])
+            alternatives = [] if automatic else result.get("actions") or (
+                actual.get("top3", []) if recorded_estimates else [])
             top = []
             identical_card = False
             if game[schema.G.IN_COMBAT] and alternatives:
@@ -1075,6 +1083,8 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                         break
             context = seat_context(frame, schema, vocab, names, seat)
             mark = {}
+            if native and result.get("reason") and not game[schema.G.IN_COMBAT]:
+                mark["replay_status"] = result["reason"]
             if live:
                 mark["live_result"] = True
             if game[schema.G.IN_COMBAT] and not automatic and not (0 <= chosen < frame.n_actions):
@@ -1083,7 +1093,7 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
             elif game[schema.G.IN_COMBAT]:
                 mark["_chosen_index"] = chosen
             if not game[schema.G.IN_COMBAT]:
-                mark["ai_action"] = preferred_action(alternatives, frame.n_actions)
+                mark["ai_action"] = result.get("action") if native else preferred_action(alternatives, frame.n_actions)
                 # Exclude transport/session headers, retain every observed game
                 # field, table and trailer. Only identical states prove a rollback.
                 mark["state_fingerprint"] = hashlib.sha256(
@@ -1182,7 +1192,9 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                         row["route_confirmed_by_landing"] = True
                     row["route_options"] = [dict(label=label, played=index == chosen, ai=index == row.get("ai_action"))
                                             for index, (_, label) in choices.items()]
-                    if isinstance(backend, SpireNetBackend) and pwin is not None and result.get("model") == model:
+                    if native and pwin is not None:
+                        backend.route_scores(row, result, choices, chosen)
+                    elif isinstance(backend, SpireNetBackend) and pwin is not None and result.get("model") == model:
                         context = capture_branch_context(backend, tracker)
                         work = iter_route_scores(backend, frame, choices, chosen, row, context, expected)
                         if defer:
@@ -1211,14 +1223,14 @@ def scan_frames(folder, entries, backend, logs, expected, errors, *, tracker=Non
                         pass
                     else:
                         preview_menus[row["id"]] = row, chosen, titles
-            if completed and isinstance(backend, SpireNetBackend) and pwin is not None:
+            if completed and (native or isinstance(backend, SpireNetBackend)) and pwin is not None:
                 labels = {**prior_labels, chosen: row["chosen"]}
                 if kind == "BUNDLE" and vocab is not None:
                     labels = {index: branch_label(frame, index, schema, vocab, names)
                               for index in card_reward_options(frame, schema)}
                     row["chosen"] = labels.get(chosen, row["chosen"])
                 pending_by_end[flow.end].append((frame, chosen, labels, row,
-                                                 capture_branch_context(backend, tracker)))
+                                                 None if native else capture_branch_context(backend, tracker)))
             if not peek:
                 previous = chosen
             yield row, jobs
@@ -1475,7 +1487,7 @@ def assemble_report(run, run_path, history, sessions, rows, warnings, reward_log
         live_results=sum(bool(row.get("live_result")) for row in rows),
         reconstructed_steps=sum(bool(row.get("reconstructed")) for row in rows),
         combat_actions=sum("combat_seq" in row for row in rows),
-        unvalued_actions=sum(row.get("observation") == "action_only" for row in rows),
+        unvalued_actions=sum("combat_seq" in row and row.get("pwin") is None for row in rows),
         model=sorted({row["model"] for row in rows if row["model"]}),
         sessions=[folder.name for folder in sessions],
     )

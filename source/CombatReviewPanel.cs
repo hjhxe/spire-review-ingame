@@ -42,6 +42,7 @@ internal sealed class CombatReviewPanel : IDisposable
     private CombatWorker? _worker;
     private long _idleSince;
     private int _start;
+    private bool _aiow;
     public bool Busy => _activeTask is not null;
     public int ActiveFloor => _activeFloor;
     public bool HasWorker => _worker is not null;
@@ -49,19 +50,25 @@ internal sealed class CombatReviewPanel : IDisposable
     public event Action<string>? AutomaticWorkerLost;
     public string Progress => _progressText;
     public event Action<string,int,int,JsonElement,string>? Finished;
+    public event Action<string,int,int,JsonElement,string>? AiowFinished;
     public bool Automatic { get; private set; }
     public bool ReadingCaches => Busy && _start < 0;
     public bool AutomaticDiff => Automatic && _start == 0 && _cts is { IsCancellationRequested: false };
     public bool AutomaticReplay => Automatic && _start > 0 && _cts is { IsCancellationRequested: false };
     public bool Running(string? path) => _cts is { IsCancellationRequested: false } && _activeRunPath == path;
-    public bool Running(string? path, int floor, int start) =>
-        Running(path) && _activeFloor == floor && _start == start;
-    private (string path, int floor, int start, bool legacy)? _priority;
-    public bool Waiting(string? path, int floor, int start) =>
-        _priority is { } next && next.path == path && next.floor == floor && next.start == start;
+    public bool Running(string? path, int floor, int start, bool aiow = false) =>
+        Running(path) && _activeFloor == floor && _start == start && _aiow == aiow;
+    private (string path, int floor, int start, bool legacy, bool aiow, string? modelHash)? _priority;
+    public bool Waiting(string? path, int floor, int start, bool aiow = false) =>
+        _priority is { } next && next.path == path && next.floor == floor && next.start == start && next.aiow == aiow;
     public const string Stopped = "分析已停止";
     public bool ManualBusy => Busy && (!Automatic || _priority.HasValue);
     public void Stop() { _priority=null; CancelActive(); }
+    public void StopAiow()
+    {
+        if (_priority?.aiow == true) _priority = null;
+        if (_aiow && Busy) CancelActive();
+    }
     public void StopAutomatic() { if (Automatic) CancelActive(); }
     public void DropOtherRun(string? path)
     {
@@ -84,25 +91,26 @@ internal sealed class CombatReviewPanel : IDisposable
         Launch(path, 0, -1, legacy: false, floors);
     }
 
-    public void Request(string path, int floor, int start, bool automatic = false, bool legacy = false)
+    public void Request(string path, int floor, int start, bool automatic = false, bool legacy = false, bool aiow = false,
+        string? modelHash = null)
     {
         if (string.IsNullOrEmpty(path) || floor <= 0) return;
         if (Busy)
         {
             if (!automatic && Automatic && !_priority.HasValue)
             {
-                if (Running(path, floor, start))
+                if (Running(path, floor, start, aiow) && _worker?.ModelHash == modelHash)
                     Automatic = false;
                 else
                 {
-                    _priority = (path, floor, start, legacy);
+                    _priority = (path, floor, start, legacy, aiow, modelHash);
                     CancelActive();
                 }
             }
             return;
         }
         Automatic = automatic;
-        Launch(path, floor, start, legacy);
+        Launch(path, floor, start, legacy, aiow: aiow, modelHash: modelHash);
     }
     private volatile string _progressText = "";
 
@@ -165,15 +173,16 @@ internal sealed class CombatReviewPanel : IDisposable
                     Finished?.Invoke(doneRun, GetInt(hit, "floor"), GetStr(hit, "mode") == "diff" ? 0 : 1, hit, "");
         }
         else if (!automatic || !cancelled)
-            Finished?.Invoke(doneRun, doneFloor, _start, data, failure);
+            (_aiow ? AiowFinished : Finished)?.Invoke(doneRun, doneFloor, _start, data, failure);
         if (_priority is {} next)
         {
             _priority = null;
-            Request(next.path, next.floor, next.start, legacy: next.legacy);
+            Request(next.path, next.floor, next.start, legacy: next.legacy, aiow: next.aiow, modelHash: next.modelHash);
         }
     }
 
-    private void Launch(string runPath, int floor, int start, bool legacy, int[]? floors = null)
+    private void Launch(string runPath, int floor, int start, bool legacy, int[]? floors = null, bool aiow = false,
+        string? modelHash = null)
     {
         var task = start == 0 ? "combat-diff" : "combat-takeover";
         var fromTurn = Math.Max(1, start);
@@ -185,13 +194,15 @@ internal sealed class CombatReviewPanel : IDisposable
             ? $"正在对第 {floor} 层运行逐回合分歧分析…"
             : $"正在由模型从第 {fromTurn} 回合接管第 {floor} 层战斗…";
         _start = start;
-        if (_worker?.RunPath != runPath || legacy) ReleaseWorker();
+        _aiow = aiow;
+        // Each long-lived worker owns a single engine, including its native state and caches.
+        if (_worker?.RunPath != runPath || _worker.Aiow != aiow || _worker.ModelHash != modelHash || legacy) ReleaseWorker();
         if (legacy)
         {
             _activeTask = Task.Run(() => ExecuteBridgeTask(task, runPath, floor, fromTurn, token), token);
             return;
         }
-        var worker = _worker ??= new CombatWorker(_python, _bridge, runPath);
+        var worker = _worker ??= new CombatWorker(_python, _bridge, runPath, aiow, modelHash);
         _activeTask = Task.Run(() => worker.Send(floor, start, floors, text => _progressText = text, token), token);
     }
 
